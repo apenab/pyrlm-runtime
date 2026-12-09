@@ -2970,7 +2970,9 @@ def _adapter_identity(adapter: object) -> str:
 
 def _cache_key(*, text: str, model: str | None, max_tokens: int, recursive: bool = False) -> str:
     model_part = model or "default"
-    rec_part = "recursive" if recursive else "simple"
+    # "recursive-v2": entries written before the recursive token total was
+    # deduplicated hold inflated usage, so they must not be hit.
+    rec_part = "recursive-v2" if recursive else "simple"
     return f"model={model_part}|max_tokens={max_tokens}|mode={rec_part}|text={text}"
 
 

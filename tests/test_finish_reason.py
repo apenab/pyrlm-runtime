@@ -149,3 +149,58 @@ def test_json_keeps_the_step_list_shape_and_drops_finish_reason(tmp_path):
     restored = Trace.from_json(raw)
     assert restored.finish_reason is None
     assert restored.total_tokens == trace.total_tokens
+
+
+def _legacy_key(text: str, *, recursive: bool) -> str:
+    # The on-disk key format of pyrlm-runtime <= 1.0.3, written out literally:
+    # these entries exist in users' .rlm_cache directories.
+    mode = "recursive" if recursive else "simple"
+    return f"model=_MeteredAdapter|max_tokens=1024|mode={mode}|text={text}"
+
+
+def test_recursive_entries_cached_before_the_token_fix_are_not_reused(tmp_path):
+    from pyrlm_runtime import FileCache
+    from pyrlm_runtime.cache import CacheRecord
+
+    # A depth-1 subtree that really cost 30 tokens, cached with the old,
+    # inflated total.
+    FileCache(tmp_path / "cache").set(
+        _legacy_key("level one", recursive=True),
+        CacheRecord(
+            text="stale", usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=40)
+        ),
+    )
+    adapter = _MeteredAdapter(
+        [
+            "```python\nr = llm_query('level one')\n```",
+            "```python\ns = llm_query('level two')\n```",
+            "FINAL: leaf",
+            "FINAL: middle",
+            "FINAL: done",
+        ]
+    )
+    _, trace, _ = _run(
+        adapter,
+        tmp_path,
+        policy=Policy(max_recursion_depth=3),
+        recursive_subcalls=True,
+        max_recursion_depth=3,
+    )
+    assert not any(step.cache_hit for step in trace.steps)
+    assert trace.total_tokens == adapter.spent == 50
+
+
+def test_single_call_entries_from_before_the_token_fix_still_hit(tmp_path):
+    from pyrlm_runtime import FileCache
+    from pyrlm_runtime.cache import CacheRecord
+
+    FileCache(tmp_path / "cache").set(
+        _legacy_key("sub", recursive=False),
+        CacheRecord(
+            text="cached", usage=Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10)
+        ),
+    )
+    adapter = _MeteredAdapter(["```python\nr = llm_query('sub')\n```", "FINAL: done"])
+    _, trace, _ = _run(adapter, tmp_path)
+    [hit] = [step for step in trace.steps if step.cache_hit]
+    assert hit.output == "cached"
