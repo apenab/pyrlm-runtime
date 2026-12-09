@@ -98,6 +98,14 @@ def test_def_and_lambda_do_not_survive_the_cell():
     assert "NameError" in (repl.exec("f(1)").error or "")
     assert repl.exec("g = lambda x: x + 1\nprint(g(1))").stdout.strip() == "2"
     assert repl.exec("g(1)").error == "TypeError: object is not callable"
+    assert repl.exec("def k(x):\n    return x\nh = k\nprint(h(2))").stdout.strip() == "2"
+    assert repl.exec("h(1)").error == "TypeError: object is not callable"
+
+
+def test_generator_expressions_work():
+    result = MontyREPL().exec("print(sum(x * x for x in range(4)), list(c for c in 'ab'))")
+    assert result.error is None
+    assert result.stdout.strip() == "14 ['a', 'b']"
 
 
 def test_suggested_alternatives_work():

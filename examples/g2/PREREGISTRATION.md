@@ -30,7 +30,7 @@ and aggregate.
   |---|---|
   | `queries.json` | `c2312a729729e55de134ff65996802b68f263da085f1ef3267f63ff15ae64950` |
   | `corpus.json` | `d89251ef5069beafca4592f852e482eeb2fe51b851d6f67db350ee0b3e45f429` |
-  | `MONTY_SYSTEM_PROMPT_SUPPLEMENT` (UTF-8 text, `pyrlm_runtime.prompts`) | `90d3057b8c9a4f2280fbd65e4d3b52a0692e85a351d45e18d50b8fc13b7f170a` |
+  | `MONTY_SYSTEM_PROMPT_SUPPLEMENT` (UTF-8 text, `pyrlm_runtime.prompts`) | `345af6414d481040e32cf15d1ca4d6d716633775604490824f148294b8b29f9f` |
 
   The supplement is pinned because it is part of what the monty arm is shown.
   The harness hashes it from `pyrlm_runtime.prompts`, where RLM reads it.
