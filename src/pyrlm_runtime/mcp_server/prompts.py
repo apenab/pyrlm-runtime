@@ -52,6 +52,47 @@ GET_PAGES_INSTRUCTION = (
     "Use `get_pages` with a hit's `logical_doc_id` to read neighbouring pages of the same document."
 )
 
+DEEP_SEARCH_DESCRIPTION = (
+    "Higher-recall search for hard queries: rewrites the query several ways, searches each "
+    "variant, merges the candidates and reranks them with an LLM. Use it when `search` "
+    "returns results that match the words but not the intent, or when relevance depends on "
+    "an implicit property of the document. Slower (seconds to a minute) and incurs LLM cost "
+    "on the server. Same result format as `search`."
+)
+DEEP_SEARCH_INSTRUCTION = (
+    "Use `deep_search` only when `search` results match the words but miss the intent: it is "
+    "slower and costs LLM calls. Do not retry it automatically."
+)
+
+REWRITE_PROMPT = """\
+You rewrite search queries to improve recall over a document collection.
+
+Given the user's query, write exactly {n} alternative queries that look for the same
+information with different wording. Use synonyms, related terms, the vocabulary an author
+of a relevant document would use, and broader or narrower phrasings. Each alternative must
+keep the intent of the original query.
+
+Rules:
+- Each alternative is one concise query of 3 to 20 words.
+- Do not repeat the original query, and do not write near-duplicates of each other.
+- Do not answer the query.
+- Keep names, codes and identifiers only when the intent depends on them.
+- Write in the language of the original query.
+
+Return one JSON object on a single line, with no prose and no code fence:
+{"rewrites": ["...", "..."]}
+"""
+"""Default rewrite system prompt. ``{n}`` is the number of rewrites."""
+
+
+def render_rewrite_prompt(template: str, n: int) -> str:
+    """Put ``n`` in place of ``{n}``.
+
+    Uses ``str.replace``: the template holds a literal JSON example, whose
+    braces ``str.format`` would read as fields.
+    """
+    return template.replace("{n}", str(n))
+
 
 def server_instructions(tool_instructions: Sequence[str]) -> str:
     """Join the instruction lines of the published tools and the untrusted-text warning."""
