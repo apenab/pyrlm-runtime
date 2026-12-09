@@ -15,6 +15,7 @@ from pyrlm_runtime.mcp_server import (
     ConfigError,
     Secrets,
     ServerConfig,
+    build_adapter,
     build_retriever,
     build_server,
     run_server,
@@ -48,11 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    retriever = None
+    retriever = adapter = None
     try:
         secrets = Secrets.from_env()
         retriever = build_retriever(config, secrets)
-        server = build_server(retriever=retriever, config=config)
+        adapter = build_adapter(config, secrets)
+        server = build_server(retriever=retriever, config=config, adapter=adapter)
         run_server(server, config, bearer_token=secrets.bearer_token)
     except ConfigError as exc:
         print(f"pyrlm-mcp: {exc}", file=sys.stderr)
@@ -60,9 +62,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        close = getattr(retriever, "close", None)
-        if callable(close):
-            close()
+        for resource in (adapter, retriever):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                close()
     return 0
 
 

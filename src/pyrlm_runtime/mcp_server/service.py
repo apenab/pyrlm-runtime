@@ -43,6 +43,14 @@ class NotFound(ServiceError):
     """The requested id does not exist."""
 
 
+class ServerBusy(ServiceError):
+    """Every slot for the tool is taken; the client may retry later."""
+
+
+class TimedOut(ServiceError):
+    """The tool ran past its time limit."""
+
+
 class ScopedRetriever:
     """Wrap a retriever so every search honours the server's scope.
 
