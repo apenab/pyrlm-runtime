@@ -179,3 +179,16 @@ def test_cache_is_off_even_for_a_repeated_subcall(bench, g2):
     record = bench.run_g2_cell(queries[0], "monty", context, make)
     assert record.finish_reason == "completed"
     assert record.cache_hits == 0
+
+
+def test_fake_run_is_labelled_a_self_check(bench, capsys):
+    assert bench.main_g2(["--fake"]) == 0
+    report = capsys.readouterr().out
+    assert report.count(bench.SELF_CHECK_BANNER) == 2
+    assert "VERDICT" not in report
+
+
+def test_fake_run_refuses_an_output_file(bench, tmp_path):
+    with pytest.raises(SystemExit):
+        bench.main_g2(["--fake", "--out", str(tmp_path / "results.jsonl")])
+    assert not (tmp_path / "results.jsonl").exists()

@@ -339,6 +339,7 @@ SANDBOX_ERROR = re.compile(
 MAX_SANDBOX_ERROR_RATE = Fraction(1, 10)
 MAX_COMPLETION_DROP = Fraction(1, 10)
 CELL_KINDS = ("repl_exec", "sub_repl_exec")
+SELF_CHECK_BANNER = "HARNESS SELF-CHECK (scripted FakeAdapter, no model)"
 
 
 class NoCache(FileCache):
@@ -529,7 +530,9 @@ def verdict(
     return G2Verdict(passed=valid and rule_a and rule_b, valid=valid, reasons=reasons), arms
 
 
-def format_g2_report(result: G2Verdict, arms: dict[str, ArmSummary]) -> str:
+def format_g2_report(
+    result: G2Verdict, arms: dict[str, ArmSummary], *, self_check: bool = False
+) -> str:
     lines = [
         f"{'arm':<8} {'runs':>5} {'completed':>10} {'correct':>8} {'cells':>6}"
         f" {'sandbox err':>12} {'exceptions':>11} {'tokens':>10}",
@@ -542,7 +545,11 @@ def format_g2_report(result: G2Verdict, arms: dict[str, ArmSummary]) -> str:
         )
     lines.append("")
     lines.extend(result.reasons)
-    if not result.valid:
+    if self_check:
+        outcome = "would pass" if result.passed else "would not pass"
+        lines.insert(0, f"{SELF_CHECK_BANNER}\n")
+        lines.append(f"{SELF_CHECK_BANNER}: the rule {outcome}. This is not a G2 verdict.")
+    elif not result.valid:
         lines.append("VERDICT: INVALID RUN, no decision")
     else:
         lines.append(f"VERDICT: L3 {'PASSES' if result.passed else 'DOES NOT PASS'} G2")
@@ -603,6 +610,8 @@ def main_g2(argv: list[str]) -> int:
     parser.add_argument("--queries", type=Path, default=G2_QUERIES)
     parser.add_argument("--out", type=Path, help="JSONL file, one record per run")
     args = parser.parse_args(argv)
+    if args.fake and args.out:
+        parser.error("--out is for real runs; a --fake run is not a G2 result")
 
     if not MONTY_AVAILABLE:
         print("ERROR: pydantic-monty is not installed.", file=sys.stderr)
@@ -636,7 +645,7 @@ def main_g2(argv: list[str]) -> int:
             out.close()
     result, arms = verdict(records, queries)
     print()
-    print(format_g2_report(result, arms))
+    print(format_g2_report(result, arms, self_check=args.fake))
     return 0
 
 
