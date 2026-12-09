@@ -266,6 +266,7 @@ rlm = RLM(
     # REPL backend
     repl_backend="python",              # "python" (default) or "monty" (sandboxed)
     repl_exec_timeout=60.0,             # Per-exec CPU-time budget in seconds (python backend; None disables)
+    monty_limits=None,                  # MontyLimits for every Monty cell (monty backend; None = 5 s default)
 
     # Conversation history & compaction
     conversation_history=True,          # Multi-turn mode (default: True)
@@ -763,12 +764,26 @@ rlm = RLM(adapter=adapter, repl_backend="python")
 
 ### MontyREPL (secure sandbox)
 
-Uses [pydantic-monty](https://github.com/pydantic/pydantic-monty), a Rust-based Python interpreter with compile-time safety. Enforces resource limits: 5s duration, 128MB memory, 1M allocations.
+Uses [pydantic-monty](https://github.com/pydantic/pydantic-monty), a Rust-based Python interpreter with compile-time safety. Enforces resource limits per cell: by default 5s duration, 128MB memory, 1M allocations, recursion depth 100.
 
 ```python
 # Requires: pip install pydantic-monty
 rlm = RLM(adapter=adapter, repl_backend="monty")
 ```
+
+**Limits.** Pass `monty_limits` to change them. The RLM applies them to every Monty cell it runs, recursive sub-RLMs included:
+
+```python
+from pyrlm_runtime import MontyLimits
+
+rlm = RLM(
+    adapter=adapter,
+    repl_backend="monty",
+    monty_limits=MontyLimits(max_duration_secs=120.0),
+)
+```
+
+`max_duration_secs` is wall-clock time and includes the time spent inside external functions (`llm_query`, `ask`, `es_*`). A cell that makes three 2-second subcalls exceeds the 5 s default, fails with `TimeoutError: time limit exceeded`, and loses the variables it assigned. Raise the limit when cells call the LLM. `monty_limits` is ignored with `repl_backend="python"`, as `repl_exec_timeout` is ignored with `"monty"`, so one configuration can switch backends.
 
 **How MontyREPL handles complex objects:** Python objects like `Context` can't run natively in the Rust sandbox. MontyREPL uses an **object proxy** system — methods are registered as external functions with `{name}__{method}` naming, and AST rewrites transform `ctx.method()` calls into `ctx__method()` calls transparently.
 

@@ -25,6 +25,7 @@ from .constants import (
 )
 from .context import Context
 from .env import PythonREPL, REPLProtocol
+from .env_monty import MontyLimits
 from .events import RLMEvent, RLMEventListener
 from .policy import (
     MaxStepsExceeded,
@@ -308,6 +309,13 @@ class RLM:
     # charged against it — only actual CPU spinning is. Applies to the
     # PythonREPL backend only; Monty has its own limits. Set to None to disable.
     repl_exec_timeout: float | None = 60.0
+    # Resource limits for every MontyREPL this RLM builds, recursive sub-RLMs
+    # included. None keeps MontyLimits() (5 s per cell). The duration is
+    # wall-clock and includes time spent inside external functions (llm_query,
+    # es_*), so cells that make several subcalls need a higher value. Ignored
+    # when repl_backend="python", the same way repl_exec_timeout is ignored for
+    # monty, so one configuration can switch backends.
+    monty_limits: MontyLimits | None = None
     # Multi-turn conversation history (default: enabled).
     # When True the LLM sees all previous assistant responses and REPL
     # results, enabling self-correction across iterations.
@@ -417,7 +425,7 @@ class RLM:
         if self.repl_backend == "monty":
             from .env_monty import MontyREPL
 
-            return MontyREPL()
+            return MontyREPL(limits=self.monty_limits)
         raise ValueError(
             f"Invalid repl_backend={self.repl_backend!r}. Expected 'python' or 'monty'."
         )

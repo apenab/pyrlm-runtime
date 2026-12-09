@@ -19,6 +19,7 @@ from .doctools import (
     create_doc_tools,
 )
 from .env import ExecResult, PythonREPL
+from .env_monty import MontyLimits
 from .policy import (
     MaxRecursionExceeded,
     MaxStepsExceeded,
@@ -76,6 +77,7 @@ __all__ = [
     "ndcg_at_k",
     "recall_at_k",
     "PythonREPL",
+    "MontyLimits",
     "ExecResult",
     "Policy",
     "PolicyError",
