@@ -50,7 +50,7 @@ import time
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pyrlm_runtime import Context, FileCache, MontyLimits, Policy, RLM
 from pyrlm_runtime.adapters import (
@@ -397,10 +397,18 @@ class ArmSummary:
         return Fraction(self.sandbox_error_cells, self.cells) if self.cells else Fraction(0)
 
 
+Outcome = Literal["pass", "fail", "invalid"]
+EXIT_CODES: dict[Outcome, int] = {"pass": 0, "fail": 1, "invalid": 2}
+VERDICT_LINES: dict[Outcome, str] = {
+    "pass": "VERDICT: L3 PASSES G2",
+    "fail": "VERDICT: L3 DOES NOT PASS G2",
+    "invalid": "VERDICT: INVALID RUN, no decision. Fix the cause and rerun from scratch.",
+}
+
+
 @dataclass
 class G2Verdict:
-    passed: bool
-    valid: bool
+    outcome: Outcome
     reasons: list[str]
 
 
@@ -511,7 +519,18 @@ def verdict(
         reasons.append("INVALID: a subcall was served from the cache")
     if len({r.model for r in records}) > 1:
         reasons.append("INVALID: the arms did not use the same model")
-    valid = not reasons
+    crashed = [r for r in records if r.exception is not None]
+    if crashed:
+        paired = len(queries) - len({r.query_id for r in crashed})
+        reasons.append(
+            f"INVALID: {len(crashed)} runs raised ({crashed[0].exception});"
+            f" {paired} of {len(queries)} queries ran on both arms without raising"
+        )
+    for backend, arm in arms.items():
+        if arm.cells == 0:
+            reasons.append(f"INVALID: the {backend} arm executed no cells")
+    if reasons:
+        return G2Verdict(outcome="invalid", reasons=reasons), arms
 
     py, mo = arms["python"], arms["monty"]
     rule_a = mo.sandbox_error_rate <= MAX_SANDBOX_ERROR_RATE
@@ -525,7 +544,7 @@ def verdict(
         f"(b) completion drop {float(py.completion_rate):.1%} - {float(mo.completion_rate):.1%}"
         f" = {float(drop) * 100:.1f} points <= 10: {'pass' if rule_b else 'FAIL'}"
     )
-    return G2Verdict(passed=valid and rule_a and rule_b, valid=valid, reasons=reasons), arms
+    return G2Verdict(outcome="pass" if rule_a and rule_b else "fail", reasons=reasons), arms
 
 
 def format_g2_report(
@@ -544,13 +563,10 @@ def format_g2_report(
     lines.append("")
     lines.extend(result.reasons)
     if self_check:
-        outcome = "would pass" if result.passed else "would not pass"
         lines.insert(0, f"{SELF_CHECK_BANNER}\n")
-        lines.append(f"{SELF_CHECK_BANNER}: the rule {outcome}. This is not a G2 verdict.")
-    elif not result.valid:
-        lines.append("VERDICT: INVALID RUN, no decision")
+        lines.append(f"{SELF_CHECK_BANNER}: outcome {result.outcome}. This is not a G2 verdict.")
     else:
-        lines.append(f"VERDICT: L3 {'PASSES' if result.passed else 'DOES NOT PASS'} G2")
+        lines.append(VERDICT_LINES[result.outcome])
     return "\n".join(lines)
 
 
@@ -634,7 +650,9 @@ def main_g2(argv: list[str]) -> int:
     result, arms = verdict(records, queries)
     print()
     print(format_g2_report(result, arms, self_check=args.fake))
-    return 0
+    if args.fake and result.outcome != "invalid":
+        return 0
+    return EXIT_CODES[result.outcome]
 
 
 if __name__ == "__main__":

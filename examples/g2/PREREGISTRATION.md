@@ -3,7 +3,8 @@
 Gate G2 of RFC-0001 (`docs/MCP-SERVER-RFC.md`, section 10) decides whether the
 `rlm_run` MCP tool (layer L3, PR-C) ships. L3 runs `RLM.run` on the Monty sandbox
 only. This file fixes the hypothesis, the sample, the classifier and the decision
-rule **before any run**. Registered on 2026-12-09, before any run with a real model.
+rule **before any run**. Registered on 2026-12-09 and amended the same day
+(validity rule), both before any run with a real model.
 
 ## Hypothesis
 
@@ -66,9 +67,25 @@ L3 passes G2 if and only if both hold:
 - **(a)** Monty cells classified as sandbox errors are at most 10 % of all Monty cells.
 - **(b)** Monty's completion rate is at most 10 percentage points below `python`'s.
 
-The run is **invalid** (no decision; fix and rerun from scratch) when a query is
-missing on either arm, there are fewer than 50 queries, any step is a cache hit,
-or the arms used different models. Comparisons use exact fractions, so 10 % passes.
+Comparisons use exact fractions, so exactly 10 % passes.
+
+### Validity (amended 2026-12-09, before any real run)
+
+The outcome is one of `pass`, `fail` or `invalid`. The run is **invalid**, the
+rule is not evaluated and there is no decision, when any of these holds:
+
+- a pre-registered query did not run exactly once on each arm, or there are
+  fewer than 50 queries;
+- **any run raised** (an API error, a timeout, a crash). The report also says
+  how many queries ran on both arms without raising. A crashed run has no cells,
+  so without this rule a run where every call fails would score 0/0 sandbox
+  errors and pass;
+- either arm executed **no cells** at all;
+- any step was a cache hit, or the arms used different models.
+
+An invalid run is fixed and rerun from scratch; it is never patched by rerunning
+only the failed queries. The script exits with 0 for `pass`, 1 for `fail` and 2
+for `invalid`.
 
 If L3 does not pass, it is not published and D-9 is not relaxed. The result is
 recorded whatever it is. Answer accuracy (`correct`, expected answer contained in
