@@ -15,11 +15,10 @@ class RLMEvent:
     repl_backend: str | None = None
     output: str | None = None
     total_steps: int | None = None
-    # run_finished: total tokens of the run, each model call counted once
-    # (Trace.total_tokens).
+    # run_finished: Trace.total_tokens, each model call counted once.
     tokens_used: int | None = None
     elapsed: float | None = None
-    # run_finished: why the run ended (same value as Trace.finish_reason).
+    # run_finished: same value as Trace.finish_reason.
     finish_reason: FinishReason | None = None
 
 

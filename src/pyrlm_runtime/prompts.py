@@ -164,8 +164,8 @@ If the answer is not in the context, respond with FINAL: NO_ANSWER.
 """
 
 
-# Appended when repl_backend="monty". Every rule below was checked against
-# pydantic-monty and is pinned by tests/test_monty_prompt.py.
+# Every rule below was checked against pydantic-monty; tests/test_monty_prompt.py
+# fails when an upgrade lifts one of them.
 MONTY_SYSTEM_PROMPT_SUPPLEMENT = """
 
 ## Sandbox rules (this REPL is a restricted Python interpreter)
@@ -278,10 +278,7 @@ def build_system_prompt(
     doc_tools_available: bool = False,
     repl_backend: str = "python",
 ) -> str:
-    """Build the effective system prompt, appending supplements as configured.
-
-    ``repl_backend="monty"`` appends ``MONTY_SYSTEM_PROMPT_SUPPLEMENT``.
-    """
+    """Build the effective system prompt, appending supplements as configured."""
     prompt = base_prompt
     if repl_backend == "monty":
         prompt += MONTY_SYSTEM_PROMPT_SUPPLEMENT

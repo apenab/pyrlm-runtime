@@ -233,10 +233,7 @@ class SmartRouter:
         )
 
         output, trace = rlm.run(query, context)
-
-        tokens = trace.total_tokens
-
-        return output, trace, tokens
+        return output, trace, trace.total_tokens
 
     def _build_rlm_kwargs(self, profile: ExecutionProfile) -> dict:
         """Build RLM kwargs based on execution profile."""

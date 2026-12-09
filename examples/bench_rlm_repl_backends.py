@@ -46,7 +46,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -54,7 +53,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from pyrlm_runtime import Context, FileCache, MontyLimits, Policy, RLM
-from pyrlm_runtime.adapters import FakeAdapter, ModelAdapter
+from pyrlm_runtime.adapters import (
+    AzureOpenAIAdapter,
+    FakeAdapter,
+    ModelAdapter,
+    OpenAICompatAdapter,
+)
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE
 from pyrlm_runtime.prompts import SUBCALL_SYSTEM_PROMPT
 
@@ -346,6 +350,9 @@ class NoCache(FileCache):
     """Cache that never hits. RLM always builds a FileCache when none is given,
     and even a fresh directory serves repeated subcalls within one run."""
 
+    def __init__(self) -> None:
+        pass
+
     def get(self, key: str) -> None:
         return None
 
@@ -359,15 +366,15 @@ class G2Record:
     category: str
     backend: str
     model: str
-    finish_reason: str | None
-    correct: bool
-    output: str
-    steps: int
-    cells: int
-    sandbox_error_cells: int
-    cache_hits: int
-    tokens: int
     elapsed_s: float
+    finish_reason: str | None = None
+    correct: bool = False
+    output: str = ""
+    steps: int = 0
+    cells: int = 0
+    sandbox_error_cells: int = 0
+    cache_hits: int = 0
+    tokens: int = 0
     exception: str | None = None
 
 
@@ -397,9 +404,9 @@ class G2Verdict:
     reasons: list[str]
 
 
-def load_g2(path: Path = G2_QUERIES) -> tuple[Context, list[dict[str, Any]]]:
-    spec = json.loads(path.read_text(encoding="utf-8"))
-    corpus = json.loads((path.parent / spec["corpus"]).read_text(encoding="utf-8"))
+def load_g2() -> tuple[Context, list[dict[str, Any]]]:
+    spec = json.loads(G2_QUERIES.read_text(encoding="utf-8"))
+    corpus = json.loads((G2_DIR / spec["corpus"]).read_text(encoding="utf-8"))
     context = Context.from_documents([doc["text"] for doc in corpus["documents"]])
     return context, spec["queries"]
 
@@ -420,40 +427,32 @@ def run_g2_cell(
 ) -> G2Record:
     adapter = make_adapter(query, backend)
     model = str(getattr(adapter, "model", None) or type(adapter).__name__)
+    rlm = RLM(
+        adapter=adapter,
+        policy=Policy(max_steps=G2_MAX_STEPS, max_subcalls=G2_MAX_SUBCALLS),
+        repl_backend=backend,
+        monty_limits=G2_MONTY_LIMITS,
+        cache=NoCache(),
+    )
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="g2-cache-") as cache_dir:
-        rlm = RLM(
-            adapter=adapter,
-            policy=Policy(max_steps=G2_MAX_STEPS, max_subcalls=G2_MAX_SUBCALLS),
-            repl_backend=backend,
-            monty_limits=G2_MONTY_LIMITS,
-            cache=NoCache(cache_dir),
+    try:
+        output, trace = rlm.run(query["query"], context)
+    except Exception as exc:  # noqa: BLE001 - a crashed run is a data point
+        return G2Record(
+            query_id=query["id"],
+            category=query["category"],
+            backend=backend,
+            model=model,
+            elapsed_s=time.perf_counter() - started,
+            exception=f"{type(exc).__name__}: {exc}",
         )
-        try:
-            output, trace = rlm.run(query["query"], context)
-        except Exception as exc:  # noqa: BLE001 - a crashed run is a data point
-            return G2Record(
-                query_id=query["id"],
-                category=query["category"],
-                backend=backend,
-                model=model,
-                finish_reason=None,
-                correct=False,
-                output="",
-                steps=0,
-                cells=0,
-                sandbox_error_cells=0,
-                cache_hits=0,
-                tokens=0,
-                elapsed_s=time.perf_counter() - started,
-                exception=f"{type(exc).__name__}: {exc}",
-            )
     cells = [step for step in trace.steps if step.kind in CELL_KINDS]
     return G2Record(
         query_id=query["id"],
         category=query["category"],
         backend=backend,
         model=model,
+        elapsed_s=time.perf_counter() - started,
         finish_reason=trace.finish_reason,
         correct=_normalize(query["expected"]) in _normalize(output),
         output=output,
@@ -462,7 +461,6 @@ def run_g2_cell(
         sandbox_error_cells=sum(is_sandbox_error(step.error) for step in cells),
         cache_hits=sum(step.cache_hit for step in trace.steps),
         tokens=trace.total_tokens,
-        elapsed_s=time.perf_counter() - started,
     )
 
 
@@ -584,30 +582,22 @@ def make_fake_adapter_factory(
     return make
 
 
+PROVIDERS = {"openai_compat": OpenAICompatAdapter, "azure": AzureOpenAIAdapter}
+
+
 def make_real_adapter_factory(
     provider: str, model: str
 ) -> Callable[[dict[str, Any], str], ModelAdapter]:
-    def make(_query: dict[str, Any], _backend: str) -> ModelAdapter:
-        if provider == "openai_compat":
-            from pyrlm_runtime.adapters import OpenAICompatAdapter
-
-            return OpenAICompatAdapter(model=model)
-        if provider == "azure":
-            from pyrlm_runtime.adapters import AzureOpenAIAdapter
-
-            return AzureOpenAIAdapter(model=model)
-        raise ValueError(f"unknown provider {provider!r}")
-
-    return make
+    adapter_class = PROVIDERS[provider]
+    return lambda _query, _backend: adapter_class(model=model)
 
 
 def main_g2(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="bench_rlm_repl_backends.py g2")
     parser.add_argument("--fake", action="store_true", help="scripted FakeAdapter, no model")
     parser.add_argument("--fake-sandbox-every", type=int, default=0)
-    parser.add_argument("--provider", choices=["openai_compat", "azure"])
+    parser.add_argument("--provider", choices=sorted(PROVIDERS))
     parser.add_argument("--model")
-    parser.add_argument("--queries", type=Path, default=G2_QUERIES)
     parser.add_argument("--out", type=Path, help="JSONL file, one record per run")
     args = parser.parse_args(argv)
     if args.fake and args.out:
@@ -616,16 +606,14 @@ def main_g2(argv: list[str]) -> int:
     if not MONTY_AVAILABLE:
         print("ERROR: pydantic-monty is not installed.", file=sys.stderr)
         return 2
-    if args.fake:
-        make_adapter = None
-    elif args.provider and args.model:
-        make_adapter = make_real_adapter_factory(args.provider, args.model)
-    else:
+    if not args.fake and not (args.provider and args.model):
         parser.error("pass --fake, or --provider and --model")
 
-    context, queries = load_g2(args.queries)
-    if make_adapter is None:
+    context, queries = load_g2()
+    if args.fake:
         make_adapter = make_fake_adapter_factory(queries, args.fake_sandbox_every)
+    else:
+        make_adapter = make_real_adapter_factory(args.provider, args.model)
     out = args.out.open("w", encoding="utf-8") if args.out else None
 
     def on_record(record: G2Record) -> None:
