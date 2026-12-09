@@ -722,7 +722,10 @@ class RLM:
                         result_text, sub_trace = _run_recursive_subcall(
                             text=text,
                             adapter=effective_subcall_adapter,
-                            system_prompt=self.recursive_subcall_system_prompt,
+                            system_prompt=build_system_prompt(
+                                self.recursive_subcall_system_prompt,
+                                repl_backend=self.repl_backend,
+                            ),
                             max_steps=self.recursive_subcall_max_steps,
                             max_tokens=max_tokens,
                             depth=depth,
@@ -2081,6 +2084,7 @@ class RLM:
             self.system_prompt,
             retriever_available=self.retriever is not None,
             doc_tools_available=self.doc_tools is not None,
+            repl_backend=self.repl_backend,
         )
         if self.system_prompt_supplement:
             effective_system_prompt += self.system_prompt_supplement
