@@ -313,7 +313,14 @@ The result has the fields of `search`, plus `diagnostics`:
 new LLM call, so it returns at most one LLM call later, which
 `LLM_CALL_TIMEOUT_S` bounds. A call still running after
 `DEEP_SEARCH_TIMEOUT_S + LLM_CALL_TIMEOUT_S` gets a tool error; that takes a
-slow retriever or an `ADAPTER_FACTORY` adapter that ignores its own timeout. When
+slow retriever or an `ADAPTER_FACTORY` adapter that ignores its own timeout.
+
+That sum is the longest a caller waits for one `deep_search` call: 150 s with
+the defaults (90 s + 60 s). This holds for every caller, including an agent
+that calls `deep_search` from inside its own tool loop or from a nested
+call. A caller whose own timeout is shorter, such as a client with a 30 s
+limit per tool call, gives up first. Set its timeout above the sum, or lower
+`DEEP_SEARCH_TIMEOUT_S` and `LLM_CALL_TIMEOUT_S` below it. When
 `MAX_CONCURRENT_DEEP_SEARCH` calls are running, another one gets a "server
 busy" tool error at once. When a call is cancelled, for example by the
 client, the pipeline stops before its next LLM call; its slot comes back when
