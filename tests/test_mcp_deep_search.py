@@ -160,6 +160,7 @@ class TestDegradation:
                 id="rewrite-raises",
             ),
             pytest.param(ScriptedLLM(rewrite_text=""), id="rewrite-empty"),
+            pytest.param(ScriptedLLM(rewrites=[]), id="rewrite-empty-list"),
         ],
     )
     def test_no_rewrites_continue_as_low(self, llm):
