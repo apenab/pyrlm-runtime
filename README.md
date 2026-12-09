@@ -266,6 +266,7 @@ rlm = RLM(
     # REPL backend
     repl_backend="python",              # "python" (default) or "monty" (sandboxed)
     repl_exec_timeout=60.0,             # Per-exec CPU-time budget in seconds (python backend; None disables)
+    monty_limits=None,                  # MontyLimits for every Monty cell (monty backend; None = 5 s default)
 
     # Conversation history & compaction
     conversation_history=True,          # Multi-turn mode (default: True)
@@ -532,6 +533,24 @@ trace_restored = Trace.from_json(json_str)
 
 Step kinds: `root_call`, `repl_exec`, `subcall`, `recursive_subcall`, `sub_root_call`, `sub_repl_exec`, `sub_subcall`.
 
+**Why the run ended and what it spent.** `run()` returns an answer even when a limit stops it, so read the reason from the trace:
+
+```python
+output, trace = rlm.run(query, context)
+trace.finish_reason  # "completed" | "no_answer" | "max_steps" | "budget_exceeded" | "loop_collapsed"
+trace.total_tokens   # every model call counted once, recursive subcalls included
+```
+
+| `finish_reason` | Meaning |
+|---|---|
+| `completed` | The model finalized with an answer. |
+| `no_answer` | The run ended normally and the answer is `NO_ANSWER` or empty. |
+| `max_steps` | `Policy.max_steps` stopped the loop. The output is a salvaged best effort. |
+| `budget_exceeded` | A root call went over `Policy.max_total_tokens`. The output is a salvaged best effort. |
+| `loop_collapsed` | `loop_collapse_limit` non-productive responses in a row. The output is `LOOP_COLLAPSED`. |
+
+The type is exported as `FinishReason`. The `run_finished` event of an `event_listener` carries the same value in `RLMEvent.finish_reason`, and `RLMEvent.tokens_used` equals `trace.total_tokens`. A successful recursive subcall records an aggregate `recursive_subcall` step plus copies of the child's steps; `total_tokens` counts only the copies. Up to version 1.0.3 the run total, `tokens_used` and the parent's budget counted nested recursive subcalls twice. Cache entries for recursive subcalls written by those versions hold that inflated usage, so their cache key now carries a new version and they are not reused; entries for single-call subcalls stay valid. `to_json()` keeps its format, a bare list of steps, so existing readers still work: `finish_reason` is not serialized and `from_json()` returns it as `None`. `total_tokens` is computed from the steps and survives the round trip.
+
 ### Cache
 
 File-based cache for subcall results. Avoids repeating identical LLM calls.
@@ -763,12 +782,28 @@ rlm = RLM(adapter=adapter, repl_backend="python")
 
 ### MontyREPL (secure sandbox)
 
-Uses [pydantic-monty](https://github.com/pydantic/pydantic-monty), a Rust-based Python interpreter with compile-time safety. Enforces resource limits: 5s duration, 128MB memory, 1M allocations.
+Uses [pydantic-monty](https://github.com/pydantic/pydantic-monty), a Rust-based Python interpreter with compile-time safety. Enforces resource limits per cell: by default 5s duration, 128MB memory, 1M allocations, recursion depth 100.
 
 ```python
 # Requires: pip install pydantic-monty
 rlm = RLM(adapter=adapter, repl_backend="monty")
 ```
+
+**Limits.** Pass `monty_limits` to change them. The RLM applies them to every Monty cell it runs, recursive sub-RLMs included:
+
+```python
+from pyrlm_runtime import MontyLimits
+
+rlm = RLM(
+    adapter=adapter,
+    repl_backend="monty",
+    monty_limits=MontyLimits(max_duration_secs=120.0),
+)
+```
+
+`max_duration_secs` is wall-clock time and includes the time spent inside external functions (`llm_query`, `ask`, `es_*`). A cell that makes three 2-second subcalls exceeds the 5 s default, fails with `TimeoutError: time limit exceeded`, and loses the variables it assigned. Raise the limit when cells call the LLM. `monty_limits` is ignored with `repl_backend="python"`, as `repl_exec_timeout` is ignored with `"monty"`, so one configuration can switch backends.
+
+**Prompt supplement.** With `repl_backend="monty"` the RLM appends `MONTY_SYSTEM_PROMPT_SUPPLEMENT` (from `pyrlm_runtime.prompts`) to the system prompt of the root loop and of recursive sub-RLMs. It tells the model what the sandbox rejects, so it does not spend steps on sandbox errors: almost no `import` (`sys`, `os`, `typing`, `asyncio` and `pathlib` import but give no environment or file access), no `class`, a `def` or `lambda` does not persist to the next cell, no `with` / `yield` / `match`, no `open` / `getattr` / `eval` / `exec`, and the per-cell time limit includes subcalls. `tests/test_monty_prompt.py` runs each rule against the installed pydantic-monty.
 
 **How MontyREPL handles complex objects:** Python objects like `Context` can't run natively in the Rust sandbox. MontyREPL uses an **object proxy** system — methods are registered as external functions with `{name}__{method}` naming, and AST rewrites transform `ctx.method()` calls into `ctx__method()` calls transparently.
 

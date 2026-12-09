@@ -19,6 +19,7 @@ from .doctools import (
     create_doc_tools,
 )
 from .env import ExecResult, PythonREPL
+from .env_monty import MontyLimits
 from .policy import (
     MaxRecursionExceeded,
     MaxStepsExceeded,
@@ -49,7 +50,7 @@ from .router import (
     SmartRouter,
     TraceFormatter,
 )
-from .trace import Trace, TraceStep
+from .trace import FinishReason, Trace, TraceStep
 
 __all__ = [
     "Context",
@@ -76,6 +77,7 @@ __all__ = [
     "ndcg_at_k",
     "recall_at_k",
     "PythonREPL",
+    "MontyLimits",
     "ExecResult",
     "Policy",
     "PolicyError",
@@ -84,6 +86,7 @@ __all__ = [
     "MaxRecursionExceeded",
     "MaxTokensExceeded",
     "Trace",
+    "FinishReason",
     "TraceStep",
     "ModelAdapter",
     "ModelResponse",

@@ -25,6 +25,7 @@ from .constants import (
 )
 from .context import Context
 from .env import PythonREPL, REPLProtocol
+from .env_monty import MontyLimits
 from .events import RLMEvent, RLMEventListener
 from .policy import (
     MaxStepsExceeded,
@@ -43,7 +44,7 @@ from .prompts import (
     build_iteration_message,
     build_system_prompt,
 )
-from .trace import Trace, TraceStep
+from .trace import FinishReason, Trace, TraceStep
 
 
 def _package_origin(package_name: str) -> str | None:
@@ -308,6 +309,13 @@ class RLM:
     # charged against it — only actual CPU spinning is. Applies to the
     # PythonREPL backend only; Monty has its own limits. Set to None to disable.
     repl_exec_timeout: float | None = 60.0
+    # Resource limits for every MontyREPL this RLM builds, recursive sub-RLMs
+    # included. None keeps MontyLimits() (5 s per cell). The duration is
+    # wall-clock and includes time spent inside external functions (llm_query,
+    # es_*), so cells that make several subcalls need a higher value. Ignored
+    # when repl_backend="python", the same way repl_exec_timeout is ignored for
+    # monty, so one configuration can switch backends.
+    monty_limits: MontyLimits | None = None
     # Multi-turn conversation history (default: enabled).
     # When True the LLM sees all previous assistant responses and REPL
     # results, enabling self-correction across iterations.
@@ -417,7 +425,7 @@ class RLM:
         if self.repl_backend == "monty":
             from .env_monty import MontyREPL
 
-            return MontyREPL()
+            return MontyREPL(limits=self.monty_limits)
         raise ValueError(
             f"Invalid repl_backend={self.repl_backend!r}. Expected 'python' or 'monty'."
         )
@@ -560,16 +568,22 @@ class RLM:
                 json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str),
             )
 
+        # Set only where the loop is stopped by a limit; finish() turns it into
+        # the run's finish_reason.
+        stopped_by: FinishReason | None = None
+
         def finish(output: str) -> tuple[str, Trace]:
             logger.info("final answer=%s", output)
+            trace.finish_reason = _finish_reason(output, stopped_by)
             emit(
                 RLMEvent(
                     kind="run_finished",
                     query=query,
                     output=output,
                     total_steps=len(trace.steps),
-                    tokens_used=_trace_total_tokens(trace),
+                    tokens_used=trace.total_tokens,
                     elapsed=time.perf_counter() - run_started,
+                    finish_reason=trace.finish_reason,
                 )
             )
             return output, trace
@@ -714,7 +728,10 @@ class RLM:
                         result_text, sub_trace = _run_recursive_subcall(
                             text=text,
                             adapter=effective_subcall_adapter,
-                            system_prompt=self.recursive_subcall_system_prompt,
+                            system_prompt=build_system_prompt(
+                                self.recursive_subcall_system_prompt,
+                                repl_backend=self.repl_backend,
+                            ),
                             max_steps=self.recursive_subcall_max_steps,
                             max_tokens=max_tokens,
                             depth=depth,
@@ -828,7 +845,7 @@ class RLM:
                     raise
                 subcall_made = True
                 # Aggregate usage from sub-trace
-                total_tokens = sum(s.usage.total_tokens for s in sub_trace.steps if s.usage)
+                total_tokens = sub_trace.total_tokens
                 from .adapters.base import Usage
 
                 aggregated_usage = Usage(
@@ -2073,6 +2090,7 @@ class RLM:
             self.system_prompt,
             retriever_available=self.retriever is not None,
             doc_tools_available=self.doc_tools is not None,
+            repl_backend=self.repl_backend,
         )
         if self.system_prompt_supplement:
             effective_system_prompt += self.system_prompt_supplement
@@ -2118,10 +2136,12 @@ class RLM:
                     "iters); aborting with LOOP_COLLAPSED",
                     invalid_responses,
                 )
+                stopped_by = "loop_collapsed"
                 return finish("LOOP_COLLAPSED")
             try:
                 policy.check_step()
             except MaxStepsExceeded:
+                stopped_by = "max_steps"
                 # Check auto_finalize_var first (even if below min length, accept at exhaustion)
                 if self.auto_finalize_var:
                     value = repl.get(self.auto_finalize_var)
@@ -2300,6 +2320,7 @@ class RLM:
             try:
                 policy.add_tokens(response.usage.total_tokens)
             except MaxTokensExceeded:
+                stopped_by = "budget_exceeded"
                 logger.warning(
                     "Token budget exceeded after root call; triggering graceful finalization"
                 )
@@ -2949,7 +2970,9 @@ def _adapter_identity(adapter: object) -> str:
 
 def _cache_key(*, text: str, model: str | None, max_tokens: int, recursive: bool = False) -> str:
     model_part = model or "default"
-    rec_part = "recursive" if recursive else "simple"
+    # "recursive-v2": entries written before the recursive token total was
+    # deduplicated hold inflated usage, so they must not be hit.
+    rec_part = "recursive-v2" if recursive else "simple"
     return f"model={model_part}|max_tokens={max_tokens}|mode={rec_part}|text={text}"
 
 
@@ -2959,8 +2982,13 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "...<truncated>"
 
 
-def _trace_total_tokens(trace: Trace) -> int:
-    return sum(step.usage.total_tokens for step in trace.steps if step.usage)
+def _finish_reason(output: str, stopped_by: FinishReason | None) -> FinishReason:
+    if stopped_by is not None:
+        return stopped_by
+    cleaned = output.strip()
+    if not cleaned or cleaned.upper() == NO_ANSWER:
+        return "no_answer"
+    return "completed"
 
 
 def _trim_history(

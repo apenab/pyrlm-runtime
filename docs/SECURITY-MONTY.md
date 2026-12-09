@@ -28,7 +28,7 @@ Con `repl_backend="monty"`, el código del LLM **nunca llega al intérprete de
 Python del proceso anfitrión**. Se ejecuta dentro de
 [pydantic-monty](https://github.com/pydantic/pydantic-monty), un intérprete de un
 subconjunto de Python **escrito en Rust** y diseñado como sandbox. En cada paso
-se crea una instancia nueva de Monty (`env_monty.py:266`):
+se crea una instancia nueva de Monty (`MontyREPL._run_monty`, `env_monty.py`):
 
 ```python
 monty = Monty(code, inputs=..., external_functions=ext_fn_names)
@@ -39,8 +39,14 @@ monty.run(external_functions=dict(self._external_fns), limits=..., ...)
 
 El código del modelo, corriendo en Monty:
 
-- **No puede importar módulos** — no hay `import os`, `socket`, `subprocess`. No
-  existe el sistema de imports.
+- **Casi no puede importar módulos.** `socket`, `subprocess`, `re`, `json` y el
+  resto de la biblioteca estándar no existen (`ModuleNotFoundError`). Monty sí
+  acepta `import sys`, `os`, `typing`, `asyncio` y `pathlib` (comprobado con
+  pydantic-monty 0.0.7), pero sin acceso al sistema: `os.getenv`, `os.environ`,
+  `Path.read_text`, `Path.write_text` y `Path.exists` lanzan
+  `NotImplementedError`, porque Monty solo las ejecuta a través del callback
+  `os=` de `Monty.run` y `MontyREPL` no lo pasa. `os.system`, `os.listdir` y
+  `sys.argv` no existen. `tests/test_monty_prompt.py` comprueba cada caso.
 - **Sin acceso al sistema de ficheros** — no puede abrir, leer ni escribir
   archivos.
 - **Sin acceso a red** — no puede abrir sockets ni hacer peticiones.
@@ -57,44 +63,79 @@ El código del modelo, corriendo en Monty:
 El código del modelo solo puede salir del sandbox de **una** forma: llamando a una
 función que **nosotros hayamos registrado explícitamente** como función externa.
 Monty solo conoce los nombres que le pasamos en `external_functions`
-(`env_monty.py:264, 277-278`). Una función que no esté en esa lista **no existe**
+(`MontyREPL._run_monty`). Una función que no esté en esa lista **no existe**
 para el modelo.
 
-Esas funciones externas sí son código Python real que corre en el proceso. Hoy
-son, en esencia:
+Mecanismo de registro: `MontyREPL.set()` guarda cada callable en
+`self._external_fns`. Un objeto que no es un dato plano, como `Context`, entra como
+input (para leer `ctx.text`) y cada método público suyo se registra como
+`ctx__<método>` (`MontyREPL._register_object`). Un reescritor de AST traduce
+`ctx.find(...)` en `ctx__find(...)` antes de ejecutar. El modelo escribe Python
+idiomático, pero por debajo solo puede llamar a funciones de la lista.
 
-- `ask`, `llm_query`, `llm_batch`, … → hacen una llamada al proveedor del LLM
-  (salida de red controlada y conocida, la misma que ya hace cualquier app que
-  use el modelo).
-- Métodos de `Context` (`ctx.find`, `ctx.chunk`, `ctx.slice`) → solo
-  leen/segmentan texto **que ya está en memoria** (el documento que se está
-  procesando). No abren nada nuevo.
+Esas funciones sí son código Python real que corre en el proceso anfitrión. Esta es
+la lista completa que registra `RLM.run()`, sacada del código.
+`tests/test_security_monty_allowlist.py` falla si el código y estas tablas dejan de
+coincidir.
 
-Es decir: la superficie de ataque real no es "el código del modelo", sino
-**exactamente esta lista de funciones registradas** — finita, pequeña y en
-nuestro repositorio.
+**Siempre registradas** (`RLM.run()`, con cualquier configuración):
 
-Mecanismo de registro: en `set()`, un callable se guarda en `self._external_fns`
-(`env_monty.py:167-169`); los métodos de objetos complejos como `Context` se
-aplanan a `ctx__find`, `ctx__chunk`, … (`_register_object`, `env_monty.py:200-220`),
-y un reescritor de AST traduce `ctx.find(...)` → `ctx__find(...)` antes de
-ejecutar. El modelo escribe Python idiomático, pero por debajo solo puede llamar
-a funciones de la lista.
+<!-- allowlist:always -->
+| Función | Qué hace en el anfitrión |
+|---|---|
+| `peek`, `tail`, `lenP` | Leen `P`, el texto del contexto ya cargado en memoria. |
+| `ctx__slice`, `ctx__find`, `ctx__chunk`, `ctx__page`, `ctx__chunk_documents`, `ctx__get_document`, `ctx__num_documents`, `ctx__document_lengths`, `ctx__len_chars`, `ctx__metadata` | Métodos de `Context`: leen o trocean texto en memoria. `ctx.find(..., regex=True)` ejecuta `re` del anfitrión sobre ese texto. |
+| `ctx__from_text`, `ctx__from_documents` | Constructores de `Context`: crean un objeto en memoria a partir de texto que ya tiene el sandbox. |
+| `llm_query`, `llm_query_batch`, `llm_batch`, `llm_query_json`, `llm_batch_json`, `llm_query_records`, `llm_batch_records`, `ask`, `ask_chunk`, `ask_chunked`, `ask_chunks`, `ask_chunks_first` | Subcalls: una llamada al proveedor del LLM por el adapter configurado, contada por `Policy`. Con `recursive_subcalls=True` cada subcall ejecuta un RLM hijo en el mismo proceso, con su propio sandbox Monty y los mismos límites. |
+| `_parse_jsonish_response`, `pick_first_answer`, `extract_after` | Procesan texto que ya tiene el sandbox. Sin E/S. |
+| `SHOW_VARS` | Lista las variables del propio sandbox. |
+<!-- /allowlist -->
+
+**Con `retriever` configurado** (`RLM(retriever=...)`): las doce funciones de
+recuperación. Leen del índice que configuró el anfitrión. El modelo elige la
+consulta, los filtros y los `doc_id`, pero no el índice, el cliente ni las
+credenciales. Las claves de `filters` son nombres de campo arbitrarios (H3 del
+RFC-0001): quien publique el RLM debe acotar qué campos acepta.
+
+<!-- allowlist:retriever -->
+| Función | Qué hace en el anfitrión |
+|---|---|
+| `es_search`, `es_vector_search`, `es_hybrid_search`, `es_hybrid_doc_search`, `es_hybrid_search_in_doc` | Búsqueda léxica, vectorial o híbrida en el índice. |
+| `es_get`, `es_get_text`, `es_get_pages`, `es_get_pages_text` | Leen un documento o un rango de páginas por id. |
+| `es_find_pages`, `es_find_pages_text` | Buscan patrones (texto o regex del anfitrión) dentro de las páginas de un documento lógico. |
+| `es_list_logical_doc_ids` | Lista ids de documentos lógicos del índice. |
+<!-- /allowlist -->
+
+**Registradas por el consumidor.** `repl_extensions` y `doc_tools` añaden las
+funciones que devuelva quien construye el `RLM` (por ejemplo, las seis de
+`create_doc_tools`). Entran en la allowlist con el mismo mecanismo y se revisan
+como código propio del consumidor.
+
+Además de funciones, el sandbox recibe como inputs `P` (texto), `ctx` (el
+`Context`) y, con `compaction=True`, `history` (lista de turnos). Son datos: no dan
+acceso a nada fuera del sandbox.
 
 ## Límites de recursos (anti-DoS)
 
 Cada ejecución en Monty se corre con límites duros aplicados por el runtime de
-Rust (`MontyLimits`, `env_monty.py:37-52`):
+Rust (`MontyLimits`, `env_monty.py`):
 
 | Límite | Valor por defecto |
 |---|---|
-| Tiempo de ejecución | 5 s |
-| Memoria | 128 MB |
-| Asignaciones | 1.000.000 |
-| Profundidad de recursión | 100 |
+| Tiempo de ejecución (`max_duration_secs`) | 5 s |
+| Memoria (`max_memory`) | 128 MB |
+| Asignaciones (`max_allocations`) | 1.000.000 |
+| Profundidad de recursión (`max_recursion_depth`) | 100 |
 
 Esto acota el coste de un bucle infinito o de una bomba de memoria escrita por el
 modelo: la ejecución se aborta al superar el límite.
+
+`RLM(monty_limits=MontyLimits(...))` cambia estos valores para todas las celdas del
+run, sub-RLMs recursivos incluidos. El tiempo es de **reloj** e incluye el tiempo
+dentro de las funciones externas (`llm_query`, `es_*`): una celda que espera al LLM
+consume su límite sin gastar CPU. Subir el límite para permitir subcalls largos
+también permite ese tiempo de CPU por celda; lo acota el timeout del run de quien
+lo publique.
 
 ## Frontera de confianza
 
@@ -103,22 +144,23 @@ modelo: la ejecución se aborta al superar el límite.
 │  Código generado por el LLM                         │
 │        │ se ejecuta dentro de ↓                     │
 │  ┌─ Sandbox Monty (intérprete Rust) ─────────────┐  │
-│  │  sin import · sin FS · sin red · sin shell     │  │
+│  │  imports sin SO · sin FS · sin red · sin shell │  │
 │  │  sin acceso a la memoria del proceso anfitrión │  │
 │  │  límites de CPU/memoria/recursión              │  │
 │  │       │ única salida ↓                         │  │
 │  │  external_functions  (ALLOWLIST cerrada,       │  │
 │  │  código nuestro auditado: ask/llm_query,       │  │
-│  │  métodos de Context sobre texto en memoria)    │  │
+│  │  métodos de Context, es_* con retriever)       │  │
 │  └────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────┘
 ```
 
 **Mensaje para seguridad:** el código no confiable (el del LLM) nunca se ejecuta
 como Python en nuestro proceso; corre en un intérprete Rust aislado sin sistema
-de ficheros, sin red, sin imports y sin shell. Lo único que toca el mundo
-exterior es una lista explícita y auditable de funciones que nosotros decidimos
-exponer, y cuyo alcance hoy es: llamar al propio LLM y leer texto ya cargado en
-memoria. La vía de control de seguridad, por tanto, es **revisar y restringir esa
+de ficheros, sin red, sin módulos con acceso al sistema y sin shell. Lo único
+que toca el mundo exterior es una lista explícita y auditable de funciones que
+nosotros decidimos exponer, y cuyo alcance hoy es: llamar al propio LLM, leer
+texto ya cargado en memoria y, con `retriever`, leer del índice configurado. La
+vía de control de seguridad, por tanto, es **revisar y restringir esa
 allowlist** — no "confiar en lo que escriba el modelo".
 

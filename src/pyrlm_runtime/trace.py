@@ -7,6 +7,11 @@ from typing import Literal
 
 from .adapters.base import Usage
 
+# Why a run ended. "completed" and "no_answer" are normal ends (the second one
+# when the answer is NO_ANSWER or empty); the other three mean the loop was
+# stopped by a limit and the output, if any, is a salvaged best effort.
+FinishReason = Literal["completed", "no_answer", "max_steps", "budget_exceeded", "loop_collapsed"]
+
 
 @dataclass
 class TraceStep:
@@ -45,12 +50,40 @@ class TraceStep:
 class Trace:
     steps: list[TraceStep]
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Set by RLM.run when the run ends; None for a trace built any other way.
+    finish_reason: FinishReason | None = None
 
     def add(self, step: TraceStep) -> None:
         with self._lock:
             self.steps.append(step)
 
+    @property
+    def total_tokens(self) -> int:
+        """Tokens the run spent, each model call counted once.
+
+        A successful recursive subcall leaves a ``recursive_subcall`` step whose
+        usage is the child's total, followed by copies of the child's steps. The
+        aggregate is skipped so those calls are not counted twice. A
+        ``recursive_subcall`` step with ``error`` set has no copies after it and
+        is counted.
+        """
+        with self._lock:
+            steps = list(self.steps)
+        return sum(
+            step.usage.total_tokens
+            for step in steps
+            if step.usage and not (step.kind == "recursive_subcall" and step.error is None)
+        )
+
     def to_json(self) -> str:
+        """Serialize the steps as a JSON list.
+
+        ``finish_reason`` is not serialized: the format stays a bare list of
+        steps so existing readers keep working, and ``from_json`` returns a
+        trace with ``finish_reason=None``. ``total_tokens`` is derived from the
+        steps and survives the round trip.
+        """
+
         def serialize(step: TraceStep) -> dict:
             data = asdict(step)
             if step.usage:

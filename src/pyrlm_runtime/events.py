@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from .trace import TraceStep
+from .trace import FinishReason, TraceStep
 
 
 @dataclass(frozen=True)
@@ -15,8 +15,11 @@ class RLMEvent:
     repl_backend: str | None = None
     output: str | None = None
     total_steps: int | None = None
+    # run_finished: Trace.total_tokens, each model call counted once.
     tokens_used: int | None = None
     elapsed: float | None = None
+    # run_finished: same value as Trace.finish_reason.
+    finish_reason: FinishReason | None = None
 
 
 class RLMEventListener(Protocol):
