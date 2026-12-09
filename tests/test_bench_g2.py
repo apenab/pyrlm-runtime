@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
-import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -37,17 +35,55 @@ def g2(bench):
     return bench.load_g2()
 
 
-def test_preregistered_inputs_are_frozen():
-    from pyrlm_runtime.prompts import MONTY_SYSTEM_PROMPT_SUPPLEMENT
+def test_preregistered_inputs_are_frozen(bench):
+    # The harness checks the same pins at run time; this makes a drift fail CI.
+    assert set(bench.read_pins()) == {
+        "queries.json",
+        "corpus.json",
+        "MONTY_SYSTEM_PROMPT_SUPPLEMENT",
+    }
+    bench.load_g2()
 
-    prereg = (G2_DIR / "PREREGISTRATION.md").read_text(encoding="utf-8")
-    pinned = {name: (G2_DIR / name).read_bytes() for name in ("queries.json", "corpus.json")}
-    pinned["MONTY_SYSTEM_PROMPT_SUPPLEMENT"] = MONTY_SYSTEM_PROMPT_SUPPLEMENT.encode("utf-8")
-    for name, content in pinned.items():
-        digest = hashlib.sha256(content).hexdigest()
-        assert re.search(rf"`{re.escape(name)}`[^|]*\| `{digest}`", prereg), (
-            f"{name} changed after pre-registration"
-        )
+
+def _tamper(bench, monkeypatch, tmp_path, name, edit):
+    import shutil
+
+    copy = tmp_path / "g2"
+    shutil.copytree(G2_DIR, copy)
+    data = json.loads((copy / name).read_text(encoding="utf-8"))
+    edit(data)
+    (copy / name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+    monkeypatch.setattr(bench, "G2_DIR", copy)
+    monkeypatch.setattr(bench, "PREREGISTRATION", copy / "PREREGISTRATION.md")
+
+
+@pytest.mark.parametrize(
+    "name, edit",
+    [
+        ("queries.json", lambda d: d.update(queries=d["queries"][:50])),
+        ("queries.json", lambda d: [q.update(query="What is 1 + 1?") for q in d["queries"]]),
+        ("corpus.json", lambda d: d.update(documents=d["documents"][:1])),
+    ],
+    ids=["queries cut to 50", "queries replaced", "corpus cut to one document"],
+)
+def test_harness_refuses_changed_inputs_before_any_model_call(
+    bench, monkeypatch, tmp_path, capsys, name, edit
+):
+    _tamper(bench, monkeypatch, tmp_path, name, edit)
+    assert bench.main_g2(["--fake"]) == bench.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert f"{name} changed" in captured.err
+    assert captured.out == ""
+
+
+def test_harness_refuses_a_changed_supplement(bench, monkeypatch, capsys):
+    from pyrlm_runtime import prompts
+
+    monkeypatch.setattr(
+        prompts, "MONTY_SYSTEM_PROMPT_SUPPLEMENT", prompts.MONTY_SYSTEM_PROMPT_SUPPLEMENT + "x"
+    )
+    assert bench.main_g2(["--fake"]) == bench.EXIT_REFUSED
+    assert "MONTY_SYSTEM_PROMPT_SUPPLEMENT changed" in capsys.readouterr().err
 
 
 def test_sample_meets_the_preregistration(g2):
@@ -83,7 +119,7 @@ def _run_fake(bench, g2, sandbox_every):
     records = bench.run_g2(
         queries, context, bench.make_fake_adapter_factory(queries, sandbox_every)
     )
-    return records, *bench.verdict(records, queries)
+    return records, *bench.verdict(records, queries, inputs_verified=True)
 
 
 def test_harness_passes_a_clean_monty_arm(bench, g2):
@@ -143,11 +179,11 @@ def _synthetic(bench, queries, *, mo_failed: int, mo_cells: int = 100, mo_errors
 def test_rule_boundaries_are_inclusive(bench):
     queries = [{"id": f"q{i}", "category": "read"} for i in range(50)]
     at_limit = _synthetic(bench, queries, mo_failed=5, mo_errors=10)
-    assert bench.verdict(at_limit, queries)[0].outcome == "pass"
+    assert bench.verdict(at_limit, queries, inputs_verified=True)[0].outcome == "pass"
     over_a = _synthetic(bench, queries, mo_failed=0, mo_errors=11)
-    assert bench.verdict(over_a, queries)[0].outcome == "fail"
+    assert bench.verdict(over_a, queries, inputs_verified=True)[0].outcome == "fail"
     over_b = _synthetic(bench, queries, mo_failed=6)
-    assert bench.verdict(over_b, queries)[0].outcome == "fail"
+    assert bench.verdict(over_b, queries, inputs_verified=True)[0].outcome == "fail"
 
 
 def test_invalid_runs_get_no_verdict(bench):
@@ -160,11 +196,12 @@ def test_invalid_runs_get_no_verdict(bench):
         "one run raised": [replace(good[0], exception="RuntimeError: boom"), *good[1:]],
         "monty ran no cells": [replace(r, cells=0) if r.backend == "monty" else r for r in good],
     }
+    assert bench.verdict(good, queries)[0].outcome == "invalid"  # inputs not proven
     for name, records in cases.items():
-        result, _ = bench.verdict(records, queries)
+        result, _ = bench.verdict(records, queries, inputs_verified=True)
         assert result.outcome == "invalid", name
     small = queries[:49]
-    result, _ = bench.verdict(_synthetic(bench, small, mo_failed=0), small)
+    result, _ = bench.verdict(_synthetic(bench, small, mo_failed=0), small, inputs_verified=True)
     assert result.outcome == "invalid"
 
 
@@ -214,7 +251,7 @@ def test_partial_crash_leaving_fewer_than_50_pairs_is_invalid(bench, g2):
         return FakeAdapter()  # raises: no rule and no script left
 
     records = bench.run_g2(queries, context, make)
-    result, _ = bench.verdict(records, queries)
+    result, _ = bench.verdict(records, queries, inputs_verified=True)
     assert result.outcome == "invalid"
     assert any("10 of 54 queries" in statement for statement, _ in result.proofs)
     assert result.reasons == []

@@ -41,6 +41,7 @@ G2 GATE (RFC-0001, section 10):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -61,6 +62,7 @@ from pyrlm_runtime.adapters import (
     OpenAICompatAdapter,
 )
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE
+from pyrlm_runtime import prompts as runtime_prompts
 from pyrlm_runtime.prompts import SUBCALL_SYSTEM_PROMPT
 
 
@@ -330,7 +332,10 @@ def main() -> None:
 # ---------------------------------------------------------------------------
 
 G2_DIR = Path(__file__).resolve().parent / "g2"
-G2_QUERIES = G2_DIR / "queries.json"
+PREREGISTRATION = G2_DIR / "PREREGISTRATION.md"
+# A pin is a table row of PREREGISTRATION.md: | `name` ... | `sha256` |
+PIN_ROW = re.compile(r"^\s*\| `([^`]+)`[^|\n]*\| `([0-9a-f]{64})` \|", re.MULTILINE)
+EXIT_REFUSED = 3
 BACKENDS = ("python", "monty")
 
 # Pre-registered in examples/g2/PREREGISTRATION.md. Change them only with a new
@@ -445,11 +450,35 @@ class G2Verdict:
     reasons: list[str]
 
 
+class InputsChanged(Exception):
+    """An input of the experiment does not match its pin in PREREGISTRATION.md."""
+
+
+def read_pins() -> dict[str, str]:
+    return dict(PIN_ROW.findall(PREREGISTRATION.read_text(encoding="utf-8")))
+
+
 def load_g2() -> tuple[Context, list[dict[str, Any]]]:
-    spec = json.loads(G2_QUERIES.read_text(encoding="utf-8"))
-    corpus = json.loads((G2_DIR / spec["corpus"]).read_text(encoding="utf-8"))
-    context = Context.from_documents([doc["text"] for doc in corpus["documents"]])
-    return context, spec["queries"]
+    """Load the queries and corpus after checking every pinned input.
+
+    The supplement is read from the module RLM reads it from at run time.
+    """
+    inputs = {
+        "queries.json": (G2_DIR / "queries.json").read_bytes(),
+        "corpus.json": (G2_DIR / "corpus.json").read_bytes(),
+        "MONTY_SYSTEM_PROMPT_SUPPLEMENT": runtime_prompts.MONTY_SYSTEM_PROMPT_SUPPLEMENT.encode(),
+    }
+    pins = read_pins()
+    if set(pins) != set(inputs):
+        raise InputsChanged(f"pinned {sorted(pins)}, expected {sorted(inputs)}")
+    changed = [
+        name for name, data in inputs.items() if hashlib.sha256(data).hexdigest() != pins[name]
+    ]
+    if changed:
+        raise InputsChanged(f"{', '.join(changed)} changed since pre-registration")
+    queries = json.loads(inputs["queries.json"])["queries"]
+    corpus = json.loads(inputs["corpus.json"])["documents"]
+    return Context.from_documents([doc["text"] for doc in corpus]), queries
 
 
 def is_sandbox_error(error: str | None) -> bool:
@@ -545,6 +574,8 @@ def validity_proofs(
     records: list[G2Record],
     queries: list[dict[str, Any]],
     arms: dict[str, ArmSummary],
+    *,
+    inputs_verified: bool,
 ) -> list[tuple[str, bool]]:
     ran = sorted((r.query_id, r.backend) for r in records)
     expected = sorted((q["id"], b) for q in queries for b in BACKENDS)
@@ -555,6 +586,7 @@ def validity_proofs(
     models = sorted({r.model for r in records})
     cells = {backend: arm.cells for backend, arm in arms.items()}
     return [
+        ("queries.json, corpus.json and the supplement match their pins", inputs_verified),
         (f"at least 50 queries ({len(queries)})", len(queries) >= 50),
         ("every query ran exactly once on each arm", ran == expected),
         (
@@ -575,9 +607,11 @@ def validity_proofs(
 def verdict(
     records: list[G2Record],
     queries: list[dict[str, Any]],
+    *,
+    inputs_verified: bool = False,
 ) -> tuple[G2Verdict, dict[str, ArmSummary]]:
     arms = {backend: summarize(records, backend) for backend in BACKENDS}
-    proofs = validity_proofs(records, queries, arms)
+    proofs = validity_proofs(records, queries, arms, inputs_verified=inputs_verified)
     if not all(proven for _, proven in proofs):
         return G2Verdict(outcome="invalid", proofs=proofs, reasons=[]), arms
 
@@ -682,7 +716,11 @@ def main_g2(argv: list[str]) -> int:
     if not args.fake and not (args.provider and args.model):
         parser.error("pass --fake, or --provider and --model")
 
-    context, queries = load_g2()
+    try:
+        context, queries = load_g2()
+    except InputsChanged as exc:
+        print(f"REFUSED before any model call: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
     if args.fake:
         make_adapter = make_fake_adapter_factory(queries, args.fake_sandbox_every)
     else:
@@ -704,7 +742,7 @@ def main_g2(argv: list[str]) -> int:
     finally:
         if out is not None:
             out.close()
-    result, arms = verdict(records, queries)
+    result, arms = verdict(records, queries, inputs_verified=True)
     print()
     print(format_g2_report(result, arms, self_check=args.fake))
     if args.fake and result.outcome != "invalid":

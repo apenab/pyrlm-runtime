@@ -21,8 +21,10 @@ and aggregate.
   6 device sheets, 6 meeting notes, all fictional). The corpus is passed as
   `Context.from_documents`: the model searches it with `ctx.find`, reads it with
   `ctx.get_document` / `P`, and may call sub-LLMs.
-- **Frozen files** (`tests/test_bench_g2.py` fails if they change without this
-  file changing too):
+- **Frozen inputs.** This table is the single source of the pins. The harness
+  reads it and checks the sha256 of each input before any model call, and
+  refuses to run on a mismatch (exit 3). `tests/test_bench_g2.py` checks the
+  same table, so a drift also fails CI:
 
   | File | sha256 |
   |---|---|
@@ -31,6 +33,7 @@ and aggregate.
   | `MONTY_SYSTEM_PROMPT_SUPPLEMENT` (UTF-8 text, `pyrlm_runtime.prompts`) | `90d3057b8c9a4f2280fbd65e4d3b52a0692e85a351d45e18d50b8fc13b7f170a` |
 
   The supplement is pinned because it is part of what the monty arm is shown.
+  The harness hashes it from `pyrlm_runtime.prompts`, where RLM reads it.
 
 - **Pairing:** every query runs once on each backend. The arm that runs first
   alternates by query, so provider drift does not favour one arm.
@@ -86,6 +89,8 @@ the run **proves** each statement below; anything not proven makes the run
 `invalid`, the rule is not evaluated and there is no decision. The script prints
 each statement as `[proven]` or `[NOT PROVEN]`.
 
+- `queries.json`, `corpus.json` and the supplement match their pins (the
+  harness refuses to start otherwise, so this holds for every finished run);
 - at least 50 queries;
 - every pre-registered query ran exactly once on each arm;
 - no run raised (an API error that escapes `RLM.run`, a crash). The report also
