@@ -4,8 +4,8 @@ Gate G2 of RFC-0001 (`docs/MCP-SERVER-RFC.md`, section 10) decides whether the
 `rlm_run` MCP tool (layer L3, PR-C) ships. L3 runs `RLM.run` on the Monty sandbox
 only. This file fixes the hypothesis, the sample, the classifier and the decision
 rule **before any run**. Registered on 2026-12-09 and amended the same day
-(validity rule, classifier note, pinned prompt supplement), both before any run
-with a real model.
+(validity proofs, run-time input checks, exit codes, classifier note, pinned
+prompt supplement, open question below), all before any run with a real model.
 
 ## Hypothesis
 
@@ -113,6 +113,16 @@ existing one, so results are never appended to or resumed.
 Exit codes: 0 `pass`, 1 `fail`, 2 `invalid`, 3 the harness refused to start
 (bad arguments, a changed input, an existing `--out`, pydantic-monty missing), 4
 the harness itself crashed. Only 0 and 1 carry a decision.
+
+### Open question for the owner (not part of the rule)
+
+The rule compares the arms only. It passes when both arms complete nothing (0 %
+and 0 %), or when both complete very little, because (b) measures the gap and (a)
+measures sandbox errors among the cells that ran. There is no floor on the
+`python` arm's completion rate. Adding one changes the pre-committed rule, so it
+is left to the owner to decide before the real run. Until then the script prints
+both arms' absolute completion rates on the line just above the verdict, so a
+pass is never read without them.
 
 If L3 does not pass, it is not published and D-9 is not relaxed. The result is
 recorded whatever it is. Answer accuracy (`correct`, expected answer contained in

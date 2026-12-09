@@ -657,6 +657,15 @@ def format_g2_report(
     )
     lines.append("")
     lines.extend(result.reasons)
+    # The rule compares the arms, so it also passes when both complete little.
+    # Keep the absolute rates beside the verdict so nobody reads one alone.
+    lines.append(
+        "COMPLETION: "
+        + ", ".join(
+            f"{backend} {arm.completed}/{arm.runs} ({float(arm.completion_rate):.1%})"
+            for backend, arm in arms.items()
+        )
+    )
     if self_check:
         lines.insert(0, f"{SELF_CHECK_BANNER}\n")
         lines.append(f"{SELF_CHECK_BANNER}: outcome {result.outcome}. This is not a G2 verdict.")

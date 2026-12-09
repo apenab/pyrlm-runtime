@@ -372,4 +372,6 @@ def test_a_clean_real_run_gets_a_verdict(bench, stub_endpoint, tmp_path, capsys)
     code, _, report = _real_cli(bench, tmp_path, capsys)
     assert "NOT PROVEN" not in report
     assert code == bench.EXIT_CODES["pass"]
-    assert bench.VERDICT_LINES["pass"] in report
+    *_, completion, verdict_line = report.strip().splitlines()
+    assert completion == "COMPLETION: python 54/54 (100.0%), monty 54/54 (100.0%)"
+    assert verdict_line == bench.VERDICT_LINES["pass"]
