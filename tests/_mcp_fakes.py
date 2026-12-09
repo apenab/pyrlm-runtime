@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from pyrlm_runtime.adapters import FakeAdapter
+
 
 def _doc(unit_id: str, content: str, **metadata: Any) -> dict[str, Any]:
     return {"doc_id": unit_id, "content": content, "metadata": metadata}
@@ -134,3 +136,11 @@ def make_retriever() -> PagedRetriever:
 
 def make_not_a_retriever() -> object:
     return object()
+
+
+def make_llm() -> FakeAdapter:
+    """An LLM that answers every rewrite and every rerank window."""
+    llm = FakeAdapter()
+    llm.add_rule("Rank the", "[2] > [1]")
+    llm.add_rule('"rewrites"', '{"rewrites": ["revenue costs", "north region revenue"]}')
+    return llm
