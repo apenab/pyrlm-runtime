@@ -549,7 +549,7 @@ trace.total_tokens   # every model call counted once, recursive subcalls include
 | `budget_exceeded` | A root call went over `Policy.max_total_tokens`. The output is a salvaged best effort. |
 | `loop_collapsed` | `loop_collapse_limit` non-productive responses in a row. The output is `LOOP_COLLAPSED`. |
 
-The type is exported as `FinishReason`. The `run_finished` event of an `event_listener` carries the same value in `RLMEvent.finish_reason`, and `RLMEvent.tokens_used` equals `trace.total_tokens`. A successful recursive subcall records an aggregate `recursive_subcall` step plus copies of the child's steps; `total_tokens` counts only the copies. `to_json()` serializes the steps only, so `finish_reason` is not restored by `from_json()`.
+The type is exported as `FinishReason`. The `run_finished` event of an `event_listener` carries the same value in `RLMEvent.finish_reason`, and `RLMEvent.tokens_used` equals `trace.total_tokens`. A successful recursive subcall records an aggregate `recursive_subcall` step plus copies of the child's steps; `total_tokens` counts only the copies. `to_json()` keeps its format, a bare list of steps, so existing readers still work: `finish_reason` is not serialized and `from_json()` returns it as `None`. `total_tokens` is computed from the steps and survives the round trip.
 
 ### Cache
 

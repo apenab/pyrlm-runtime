@@ -136,3 +136,16 @@ def test_token_total_counts_nested_recursion_once(tmp_path):
     # The parent's budget is charged what the subtree spent, not the inflated sum.
     [outer] = [s for s in trace.steps if s.kind == "recursive_subcall" and s.depth == 1]
     assert outer.usage is not None and outer.usage.total_tokens == 30
+
+
+def test_json_keeps_the_step_list_shape_and_drops_finish_reason(tmp_path):
+    import json
+
+    from pyrlm_runtime import Trace
+
+    _, trace, _ = _run(_MeteredAdapter(["FINAL: the answer"]), tmp_path)
+    raw = trace.to_json()
+    assert isinstance(json.loads(raw), list)
+    restored = Trace.from_json(raw)
+    assert restored.finish_reason is None
+    assert restored.total_tokens == trace.total_tokens

@@ -51,7 +51,6 @@ class Trace:
     steps: list[TraceStep]
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # Set by RLM.run when the run ends; None for a trace built any other way.
-    # Not part of to_json(), which serializes the steps only.
     finish_reason: FinishReason | None = None
 
     def add(self, step: TraceStep) -> None:
@@ -77,6 +76,14 @@ class Trace:
         )
 
     def to_json(self) -> str:
+        """Serialize the steps as a JSON list.
+
+        ``finish_reason`` is not serialized: the format stays a bare list of
+        steps so existing readers keep working, and ``from_json`` returns a
+        trace with ``finish_reason=None``. ``total_tokens`` is derived from the
+        steps and survives the round trip.
+        """
+
         def serialize(step: TraceStep) -> dict:
             data = asdict(step)
             if step.usage:
