@@ -50,8 +50,8 @@ Both expose: `exec(code) -> ExecResult`, `get(name)`, `set(name, value)`
 extra (`pip install "pyrlm-runtime[mcp]"`). Rules:
 
 - It imports only the public API of `pyrlm_runtime`, like an external consumer.
-- `service.py` holds the logic and never imports `mcp`; `server.py` is the thin
-  MCP adapter.
+- `service.py` and `deep_search.py` hold the logic and never import `mcp`;
+  `server.py` is the thin MCP adapter.
 - Tools are published by capability through the table in `server.py`.
 - Importing `pyrlm_runtime` must not import `mcp` (`tests/test_mcp_imports.py`).
 - On stdio, stdout is the protocol channel: `claim_stdio()` (in `stdio.py`)

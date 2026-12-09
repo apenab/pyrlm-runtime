@@ -195,6 +195,32 @@ manda esto:
   <id>`). No son capabilities en L1, pero conviene recordarlo en L3 (§9).
 - **Sin verificar en PR-A:** S3, S5 y S10 no afectan a L1; quedan para PR-B.
 
+**Notas verificadas en PR-B** (2026-12-09, `mcp` 2.3.0, anyio 4.16.0; comprobadas con
+`tests/test_mcp_server.py` y `tests/test_mcp_deep_search.py`):
+
+- **N12 (S5), confirmado y ampliado.** Con un handler `async` y
+  `anyio.to_thread.run_sync(..., abandon_on_cancel=True)`, la cancelación llega al
+  handler sin esperar al hilo. Antes de arrancar el hilo, `run_sync` hace un checkpoint y
+  espera un token del limitador por defecto; y el worker **no ejecuta** un trabajo cuya
+  future se canceló mientras estaba en cola. En esos casos el `finally` del hilo nunca
+  corre: el handler devuelve el slot, y un lease con lock decide quién lo devuelve
+  (`_Lease` en `server.py`).
+- **N13 (nuevo).** `MCPServer.call_tool(name, arguments)` es público. Los tests lo usan
+  para cancelar una llamada en un punto exacto (con el limitador de hilos lleno, o
+  dentro de una llamada LLM).
+- **N14 (H9), confirmado.** `ListwiseReranker` con ventana 20 y paso 10: pool 50 → 4
+  llamadas, 150 → 14, 400 → 39.
+- **N15 (código, bug corregido en PR-B).** `QueryRewriter` devolvía la línea JSON
+  `{"rewrites": []}` como un rewrite (fallback por líneas). Ahora devuelve `[]`, y
+  `deep_search` cae en `rewrite_failed`.
+- **N16 (código).** `DeadlineAdapter` está en `mcp_server/deep_search.py`, no en
+  `service.py`. `DeepSearchService` calcula el deadline desde su propio arranque con
+  `DEEP_SEARCH_TIMEOUT_S`. Además, el handler corta con error a
+  `DEEP_SEARCH_TIMEOUT_S + LLM_CALL_TIMEOUT_S`, por si un adapter de `ADAPTER_FACTORY`
+  no respeta su timeout.
+- **Sin verificar en PR-B:** S3 (no se usa `report_progress`) y S10 (timeout real del
+  cliente: T-B8).
+
 ## 5. Arquitectura
 
 ```text
