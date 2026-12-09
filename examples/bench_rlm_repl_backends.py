@@ -49,6 +49,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -335,7 +336,10 @@ G2_DIR = Path(__file__).resolve().parent / "g2"
 PREREGISTRATION = G2_DIR / "PREREGISTRATION.md"
 # A pin is a table row of PREREGISTRATION.md: | `name` ... | `sha256` |
 PIN_ROW = re.compile(r"^\s*\| `([^`]+)`[^|\n]*\| `([0-9a-f]{64})` \|", re.MULTILINE)
+# Exit codes beyond the outcomes (pass 0, fail 1, invalid 2): the harness
+# refused to start (bad arguments, changed inputs, existing --out), or crashed.
 EXIT_REFUSED = 3
+EXIT_CRASHED = 4
 BACKENDS = ("python", "monty")
 
 # Pre-registered in examples/g2/PREREGISTRATION.md. Change them only with a new
@@ -699,20 +703,28 @@ def make_real_adapter_factory(
     return lambda _query, _backend: adapter_class(model=model)
 
 
+class _G2ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_REFUSED, f"{self.prog}: error: {message}\n")
+
+
 def main_g2(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="bench_rlm_repl_backends.py g2")
+    parser = _G2ArgumentParser(prog="bench_rlm_repl_backends.py g2")
     parser.add_argument("--fake", action="store_true", help="scripted FakeAdapter, no model")
     parser.add_argument("--fake-sandbox-every", type=int, default=0)
     parser.add_argument("--provider", choices=sorted(PROVIDERS))
     parser.add_argument("--model")
-    parser.add_argument("--out", type=Path, help="JSONL file, one record per run")
+    parser.add_argument("--out", type=Path, help="new JSONL file, one record per run")
     args = parser.parse_args(argv)
     if args.fake and args.out:
         parser.error("--out is for real runs; a --fake run is not a G2 result")
+    if args.out and args.out.exists():
+        parser.error(f"--out {args.out} exists; a G2 run is never appended to or resumed")
 
     if not MONTY_AVAILABLE:
         print("ERROR: pydantic-monty is not installed.", file=sys.stderr)
-        return 2
+        return EXIT_REFUSED
     if not args.fake and not (args.provider and args.model):
         parser.error("pass --fake, or --provider and --model")
 
@@ -725,7 +737,7 @@ def main_g2(argv: list[str]) -> int:
         make_adapter = make_fake_adapter_factory(queries, args.fake_sandbox_every)
     else:
         make_adapter = make_real_adapter_factory(args.provider, args.model)
-    out = args.out.open("w", encoding="utf-8") if args.out else None
+    out = args.out.open("x", encoding="utf-8") if args.out else None
 
     def on_record(record: G2Record) -> None:
         print(
@@ -750,7 +762,17 @@ def main_g2(argv: list[str]) -> int:
     return EXIT_CODES[result.outcome]
 
 
+def run_g2_cli(argv: list[str]) -> int:
+    try:
+        return main_g2(argv)
+    except SystemExit as exc:  # argparse: --help, or a refusal with EXIT_REFUSED
+        return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
+    except Exception:  # noqa: BLE001 - a harness crash must not exit with an outcome code
+        traceback.print_exc()
+        return EXIT_CRASHED
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "g2":
-        sys.exit(main_g2(sys.argv[2:]))
+        sys.exit(run_g2_cli(sys.argv[2:]))
     main()

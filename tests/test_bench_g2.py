@@ -233,9 +233,31 @@ def test_fake_run_is_labelled_a_self_check(bench, capsys):
 
 
 def test_fake_run_refuses_an_output_file(bench, tmp_path):
-    with pytest.raises(SystemExit):
-        bench.main_g2(["--fake", "--out", str(tmp_path / "results.jsonl")])
-    assert not (tmp_path / "results.jsonl").exists()
+    assert bench.run_g2_cli(["--fake", "--out", str(tmp_path / "r.jsonl")]) == bench.EXIT_REFUSED
+    assert not (tmp_path / "r.jsonl").exists()
+
+
+def test_bad_arguments_do_not_exit_with_an_outcome_code(bench):
+    assert bench.run_g2_cli(["--provider", "openai_compat"]) == bench.EXIT_REFUSED
+
+
+def test_an_existing_output_file_is_refused_and_kept(bench, tmp_path, capsys):
+    out = tmp_path / "r.jsonl"
+    out.write_text('{"partial": true}\n')
+    argv = ["--provider", "openai_compat", "--model", "x", "--out", str(out)]
+    assert bench.run_g2_cli(argv) == bench.EXIT_REFUSED
+    assert out.read_text() == '{"partial": true}\n'
+    assert "exists" in capsys.readouterr().err
+
+
+def test_a_harness_crash_has_its_own_exit_code(bench, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("harness bug")
+
+    monkeypatch.setattr(bench, "run_g2", boom)
+    code = bench.run_g2_cli(["--fake"])
+    assert code == bench.EXIT_CRASHED
+    assert code not in bench.EXIT_CODES.values()
 
 
 def test_partial_crash_leaving_fewer_than_50_pairs_is_invalid(bench, g2):

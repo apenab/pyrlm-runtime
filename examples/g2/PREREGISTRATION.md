@@ -107,8 +107,12 @@ each statement as `[proven]` or `[NOT PROVEN]`.
 - each arm executed at least one cell.
 
 An invalid run is fixed and rerun from scratch; it is never patched by rerunning
-only the failed queries. The script exits with 0 for `pass`, 1 for `fail` and 2
-for `invalid`.
+only the failed queries. `--out` must name a new file: the harness refuses an
+existing one, so results are never appended to or resumed.
+
+Exit codes: 0 `pass`, 1 `fail`, 2 `invalid`, 3 the harness refused to start
+(bad arguments, a changed input, an existing `--out`, pydantic-monty missing), 4
+the harness itself crashed. Only 0 and 1 carry a decision.
 
 If L3 does not pass, it is not published and D-9 is not relaxed. The result is
 recorded whatever it is. Answer accuracy (`correct`, expected answer contained in
