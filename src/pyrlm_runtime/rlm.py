@@ -44,7 +44,7 @@ from .prompts import (
     build_iteration_message,
     build_system_prompt,
 )
-from .trace import Trace, TraceStep
+from .trace import FinishReason, Trace, TraceStep
 
 
 def _package_origin(package_name: str) -> str | None:
@@ -568,16 +568,22 @@ class RLM:
                 json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str),
             )
 
+        # Set only where the loop is stopped by a limit; finish() turns it into
+        # the run's finish_reason.
+        stopped_by: FinishReason | None = None
+
         def finish(output: str) -> tuple[str, Trace]:
             logger.info("final answer=%s", output)
+            trace.finish_reason = _finish_reason(output, stopped_by)
             emit(
                 RLMEvent(
                     kind="run_finished",
                     query=query,
                     output=output,
                     total_steps=len(trace.steps),
-                    tokens_used=_trace_total_tokens(trace),
+                    tokens_used=trace.total_tokens,
                     elapsed=time.perf_counter() - run_started,
+                    finish_reason=trace.finish_reason,
                 )
             )
             return output, trace
@@ -839,7 +845,7 @@ class RLM:
                     raise
                 subcall_made = True
                 # Aggregate usage from sub-trace
-                total_tokens = sum(s.usage.total_tokens for s in sub_trace.steps if s.usage)
+                total_tokens = sub_trace.total_tokens
                 from .adapters.base import Usage
 
                 aggregated_usage = Usage(
@@ -2130,10 +2136,12 @@ class RLM:
                     "iters); aborting with LOOP_COLLAPSED",
                     invalid_responses,
                 )
+                stopped_by = "loop_collapsed"
                 return finish("LOOP_COLLAPSED")
             try:
                 policy.check_step()
             except MaxStepsExceeded:
+                stopped_by = "max_steps"
                 # Check auto_finalize_var first (even if below min length, accept at exhaustion)
                 if self.auto_finalize_var:
                     value = repl.get(self.auto_finalize_var)
@@ -2312,6 +2320,7 @@ class RLM:
             try:
                 policy.add_tokens(response.usage.total_tokens)
             except MaxTokensExceeded:
+                stopped_by = "budget_exceeded"
                 logger.warning(
                     "Token budget exceeded after root call; triggering graceful finalization"
                 )
@@ -2971,8 +2980,13 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "...<truncated>"
 
 
-def _trace_total_tokens(trace: Trace) -> int:
-    return sum(step.usage.total_tokens for step in trace.steps if step.usage)
+def _finish_reason(output: str, stopped_by: FinishReason | None) -> FinishReason:
+    if stopped_by is not None:
+        return stopped_by
+    cleaned = output.strip()
+    if not cleaned or cleaned.upper() == NO_ANSWER:
+        return "no_answer"
+    return "completed"
 
 
 def _trim_history(

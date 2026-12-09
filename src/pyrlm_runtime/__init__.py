@@ -50,7 +50,7 @@ from .router import (
     SmartRouter,
     TraceFormatter,
 )
-from .trace import Trace, TraceStep
+from .trace import FinishReason, Trace, TraceStep
 
 __all__ = [
     "Context",
@@ -86,6 +86,7 @@ __all__ = [
     "MaxRecursionExceeded",
     "MaxTokensExceeded",
     "Trace",
+    "FinishReason",
     "TraceStep",
     "ModelAdapter",
     "ModelResponse",

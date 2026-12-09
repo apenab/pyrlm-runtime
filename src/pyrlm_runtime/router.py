@@ -234,8 +234,7 @@ class SmartRouter:
 
         output, trace = rlm.run(query, context)
 
-        # Calculate total tokens from trace
-        tokens = sum(step.usage.total_tokens for step in trace.steps if step.usage)
+        tokens = trace.total_tokens
 
         return output, trace, tokens
 
@@ -422,7 +421,7 @@ class TraceFormatter:
 
     def _format_summary(self, trace: Trace) -> str:
         """Format trace summary."""
-        total_tokens = sum(s.usage.total_tokens for s in trace.steps if s.usage)
+        total_tokens = trace.total_tokens
         step_counts: dict[str, int] = {}
         for step in trace.steps:
             step_counts[step.kind] = step_counts.get(step.kind, 0) + 1

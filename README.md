@@ -533,6 +533,24 @@ trace_restored = Trace.from_json(json_str)
 
 Step kinds: `root_call`, `repl_exec`, `subcall`, `recursive_subcall`, `sub_root_call`, `sub_repl_exec`, `sub_subcall`.
 
+**Why the run ended and what it spent.** `run()` returns an answer even when a limit stops it, so read the reason from the trace:
+
+```python
+output, trace = rlm.run(query, context)
+trace.finish_reason  # "completed" | "no_answer" | "max_steps" | "budget_exceeded" | "loop_collapsed"
+trace.total_tokens   # every model call counted once, recursive subcalls included
+```
+
+| `finish_reason` | Meaning |
+|---|---|
+| `completed` | The model finalized with an answer. |
+| `no_answer` | The run ended normally and the answer is `NO_ANSWER` or empty. |
+| `max_steps` | `Policy.max_steps` stopped the loop. The output is a salvaged best effort. |
+| `budget_exceeded` | A root call went over `Policy.max_total_tokens`. The output is a salvaged best effort. |
+| `loop_collapsed` | `loop_collapse_limit` non-productive responses in a row. The output is `LOOP_COLLAPSED`. |
+
+The type is exported as `FinishReason`. The `run_finished` event of an `event_listener` carries the same value in `RLMEvent.finish_reason`, and `RLMEvent.tokens_used` equals `trace.total_tokens`. A successful recursive subcall records an aggregate `recursive_subcall` step plus copies of the child's steps; `total_tokens` counts only the copies. `to_json()` serializes the steps only, so `finish_reason` is not restored by `from_json()`.
+
 ### Cache
 
 File-based cache for subcall results. Avoids repeating identical LLM calls.
