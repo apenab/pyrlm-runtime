@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
+
+from pyrlm_runtime.adapters import FakeAdapter, ModelResponse, Usage
 
 
 def _doc(unit_id: str, content: str, **metadata: Any) -> dict[str, Any]:
@@ -134,3 +137,58 @@ def make_retriever() -> PagedRetriever:
 
 def make_not_a_retriever() -> object:
     return object()
+
+
+def make_llm() -> FakeAdapter:
+    """An LLM that answers every rewrite and every rerank window."""
+    llm = FakeAdapter()
+    llm.add_rule("Rank the", "[2] > [1]")
+    llm.add_rule('"rewrites"', '{"rewrites": ["revenue costs", "north region revenue"]}')
+    return llm
+
+
+def grouped_docs(groups: int = 11, per_group: int = 60) -> list[dict[str, Any]]:
+    """Docs that only the query ``q<g>`` finds, ``per_group`` for each group ``g``."""
+    return [
+        _doc(f"g{group:02d}-{item:03d}", f"q{group} item {item}")
+        for group in range(groups)
+        for item in range(per_group)
+    ]
+
+
+class ScriptedLLM:
+    """LLM that answers rewrite and rerank prompts and records each call's kind.
+
+    ``on_rewrite`` and ``on_rerank`` run inside the call with the 1-based call
+    number of that kind; they may block or raise.
+    """
+
+    def __init__(
+        self,
+        *,
+        rewrites: list[str] | None = None,
+        rewrite_text: str | None = None,
+        rerank: str = "[1]",
+        on_rewrite: Any = None,
+        on_rerank: Any = None,
+    ) -> None:
+        self.rewrite_text = (
+            rewrite_text if rewrite_text is not None else json.dumps({"rewrites": rewrites or []})
+        )
+        self.rerank = rerank
+        self.on_rewrite = on_rewrite
+        self.on_rerank = on_rerank
+        self.calls: list[str] = []
+        self.messages: list[list[dict[str, str]]] = []
+
+    def complete(
+        self, messages: list[dict[str, str]], *, max_tokens: int = 512, temperature: float = 0.0
+    ) -> ModelResponse:
+        kind = "rerank" if "Rank the" in messages[-1]["content"] else "rewrite"
+        self.calls.append(kind)
+        self.messages.append(messages)
+        hook = self.on_rerank if kind == "rerank" else self.on_rewrite
+        if hook is not None:
+            hook(self.calls.count(kind))
+        text = self.rerank if kind == "rerank" else self.rewrite_text
+        return ModelResponse(text=text, usage=Usage(0, 0, 0))

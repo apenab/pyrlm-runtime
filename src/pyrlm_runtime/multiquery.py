@@ -88,9 +88,10 @@ def _parse_rewrites(text: str, n_expected: int) -> list[str]:
             data = json.loads(match.group(0))
             rewrites = data.get("rewrites")
             if isinstance(rewrites, list):
+                # A well-formed answer with no usable entry means no rewrites;
+                # the line fallback would return the JSON line itself.
                 out = [str(r).strip() for r in rewrites if isinstance(r, str) and r.strip()]
-                if out:
-                    return out[:n_expected]
+                return out[:n_expected]
         except Exception:
             pass
     # Fallback: line-by-line, strip bullets / numbering

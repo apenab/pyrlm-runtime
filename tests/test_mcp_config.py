@@ -9,10 +9,12 @@ pytest.importorskip("mcp")
 
 from _mcp_fakes import PagedRetriever  # noqa: E402
 
+from pyrlm_runtime.adapters import FakeAdapter, GenericChatAdapter  # noqa: E402
 from pyrlm_runtime.mcp_server.config import (  # noqa: E402
     ConfigError,
     Secrets,
     ServerConfig,
+    build_adapter,
     build_retriever,
 )
 
@@ -106,12 +108,103 @@ class TestFromEnv:
             )
 
 
+class TestLLMConfig:
+    def test_no_llm_by_default(self):
+        assert build_adapter(ServerConfig.from_env({})) is None
+
+    def test_llm_model_alone_selects_openai_compat(self):
+        config = ServerConfig.from_env({P + "LLM_MODEL": "gpt-x"})
+
+        assert config.llm_provider == "openai_compat"
+
+    def test_parses_deep_search_settings(self):
+        config = ServerConfig.from_env(
+            {
+                P + "DEEP_SEARCH_DEFAULT_EFFORT": "medium",
+                P + "DEEP_SEARCH_MAX_EFFORT": "high",
+                P + "DEEP_SEARCH_TIMEOUT_S": "12.5",
+                P + "MAX_CONCURRENT_DEEP_SEARCH": "2",
+                P + "LLM_CALL_TIMEOUT_S": "7",
+                P + "CACHE_DIR": "/tmp/cache",
+                P + "REWRITE_PROMPT_FILE": "/etc/prompt.txt",
+            }
+        )
+
+        assert config.deep_search_default_effort == "medium"
+        assert config.deep_search_max_effort == "high"
+        assert config.deep_search_timeout_s == 12.5
+        assert config.max_concurrent_deep_search == 2
+        assert config.llm_call_timeout_s == 7
+        assert config.cache_dir == "/tmp/cache"
+        assert config.rewrite_prompt_file == "/etc/prompt.txt"
+
+    def test_deep_search_defaults(self):
+        config = ServerConfig()
+
+        assert config.deep_search_default_effort == "low"
+        assert config.deep_search_max_effort == "medium"
+        assert config.deep_search_timeout_s == 90
+        assert config.max_concurrent_deep_search == 4
+        assert config.cache_dir is None
+
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {P + "DEEP_SEARCH_DEFAULT_EFFORT": "extreme"},
+            {P + "DEEP_SEARCH_DEFAULT_EFFORT": "high"},
+            {P + "MAX_CONCURRENT_DEEP_SEARCH": "0"},
+            {P + "DEEP_SEARCH_TIMEOUT_S": "0"},
+            {P + "LLM_PROVIDER": "vertex_ai", P + "LLM_MODEL": "m"},
+            {P + "LLM_PROVIDER": "openai_compat"},
+            {
+                P + "LLM_PROVIDER": "openai_compat",
+                P + "LLM_MODEL": "m",
+                P + "ADAPTER_FACTORY": "x:y",
+            },
+        ],
+    )
+    def test_invalid_llm_settings_raise_config_error(self, env):
+        with pytest.raises(ConfigError):
+            ServerConfig.from_env(env)
+
+    def test_base_url_is_read_only_from_the_prefixed_variable(self):
+        ambient = {"OPENAI_BASE_URL": "http://openai", "LLM_BASE_URL": "http://llm"}
+
+        assert ServerConfig.from_env(ambient).llm_base_url == "https://api.openai.com/v1"
+        assert (
+            ServerConfig.from_env({**ambient, P + "LLM_BASE_URL": "http://mine"}).llm_base_url
+            == "http://mine"
+        )
+
+    def test_openai_compat_makes_one_attempt_per_call_with_the_configured_timeout(self):
+        config = ServerConfig(llm_provider="openai_compat", llm_model="m", llm_call_timeout_s=7)
+
+        adapter = build_adapter(config, Secrets(llm_api_key="sk-SECRET"))
+
+        assert isinstance(adapter, GenericChatAdapter)
+        assert adapter.max_retries == 0
+        assert adapter.timeout == 7
+        assert adapter.model == "m"
+        adapter.close()
+
+    def test_adapter_factory_builds_the_adapter(self):
+        adapter = build_adapter(ServerConfig(adapter_factory="_mcp_fakes:make_llm"))
+
+        assert isinstance(adapter, FakeAdapter)
+
+    def test_adapter_factory_returning_a_non_adapter_is_rejected(self):
+        with pytest.raises(ConfigError, match="complete"):
+            build_adapter(ServerConfig(adapter_factory="_mcp_fakes:make_not_a_retriever"))
+
+
 class TestSecrets:
     ENV = {
         P + "BEARER_TOKEN": "tok-SECRET",
         P + "ES_API_KEY": "es-SECRET",
         P + "ES_HOST": "http://es:9200",
         P + "ES_INDEX": "docs",
+        P + "LLM_MODEL": "gpt-x",
+        P + "LLM_API_KEY": "llm-SECRET",
     }
 
     def test_config_round_trips_through_json_without_secrets(self):
@@ -127,7 +220,29 @@ class TestSecrets:
 
         assert secrets.bearer_token == "tok-SECRET"
         assert secrets.es_api_key == "es-SECRET"
+        assert secrets.llm_api_key == "llm-SECRET"
         assert "SECRET" not in repr(secrets)
+
+    def test_ambient_openai_key_is_not_sent_to_another_llm_host(self):
+        # Regression: OPENAI_API_KEY used to be the fallback key for any base URL.
+        env = {
+            "OPENAI_API_KEY": "sk-openai-SECRET",
+            "LLM_API_KEY": "llm-SECRET",
+            P + "LLM_MODEL": "m",
+            P + "LLM_BASE_URL": "https://llm.other-vendor.example/v1",
+        }
+
+        adapter = build_adapter(ServerConfig.from_env(env), Secrets.from_env(env))
+
+        assert Secrets.from_env(env).llm_api_key is None
+        assert "Authorization" not in adapter.headers
+        adapter.close()
+
+    def test_llm_key_stays_out_of_the_adapter_repr(self):
+        adapter = build_adapter(ServerConfig.from_env(self.ENV), Secrets.from_env(self.ENV))
+
+        assert "SECRET" not in repr(adapter)
+        adapter.close()
 
 
 class TestBuildRetriever:

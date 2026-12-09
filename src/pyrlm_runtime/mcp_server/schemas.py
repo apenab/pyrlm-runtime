@@ -7,9 +7,11 @@ structured content.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+Degradation = Literal["rewrite_failed", "rerank_failed"]
 
 
 class SearchHit(BaseModel):
@@ -78,3 +80,26 @@ class PagesResponse(BaseModel):
     truncated: bool = Field(
         default=False, description="True when pages were dropped to fit the response size cap."
     )
+
+
+class DeepSearchDiagnostics(BaseModel):
+    """How a ``deep_search`` call ran and what it cost."""
+
+    rewrites: list[str] = Field(description="LLM rewrites searched after the original query.")
+    pool_size: int = Field(description="Distinct candidates the reranker saw.")
+    llm_calls: int = Field(description="LLM calls made, cache hits excluded.")
+    elapsed_s: float
+    effort_applied: Literal["low", "medium", "high"] = Field(
+        description="Effort after the server's default and maximum were applied."
+    )
+    degraded: Degradation | None = Field(
+        default=None,
+        description="rewrite_failed: no rewrites, so only the original query was searched. "
+        "rerank_failed: results are in retrieval order, not reranked.",
+    )
+
+
+class DeepSearchResponse(SearchResponse):
+    """Result of the ``deep_search`` tool: a search response plus diagnostics."""
+
+    diagnostics: DeepSearchDiagnostics

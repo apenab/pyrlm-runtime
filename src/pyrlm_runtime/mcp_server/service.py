@@ -43,6 +43,14 @@ class NotFound(ServiceError):
     """The requested id does not exist."""
 
 
+class ServerBusy(ServiceError):
+    """Every slot for the tool is taken; the client may retry later."""
+
+
+class TimedOut(ServiceError):
+    """The tool ran past its time limit."""
+
+
 class ScopedRetriever:
     """Wrap a retriever so every search honours the server's scope.
 
@@ -123,17 +131,45 @@ class RetrievalService:
         filters: dict[str, Any] | None = None,
         include_content: bool = False,
     ) -> SearchResponse:
+        chosen = self.check_request(query, mode, filters)
+        top_k_applied = self.clamp_top_k(top_k)
+        raw_hits = search_with(self._scoped, chosen, query, top_k=top_k_applied, filters=filters)
+        return self.build_response(
+            raw_hits, mode=chosen, top_k_applied=top_k_applied, include_content=include_content
+        )
+
+    def check_request(
+        self, query: str, mode: str | None, filters: dict[str, Any] | None
+    ) -> SearchMode:
+        """Validate a search request and return the mode it runs in.
+
+        Raises:
+            InvalidRequest: the query is blank, the mode is not offered, or a
+                filter key is not allowed.
+        """
         if not query.strip():
             raise InvalidRequest("query must not be empty")
         chosen = self._resolve_mode(mode)
         self._check_filters(filters)
-        top_k_applied = self._scoped.clamp_top_k(top_k)
-        method = getattr(self._scoped, _SEARCH_METHODS[chosen])
-        raw_hits = method(query, top_k=top_k_applied, filters=filters)
+        return chosen
+
+    def clamp_top_k(self, top_k: int) -> int:
+        """``top_k`` clamped to ``[1, max_top_k]``."""
+        return self._scoped.clamp_top_k(top_k)
+
+    def build_response(
+        self,
+        raw_hits: Sequence[dict[str, Any]],
+        *,
+        mode: SearchMode,
+        top_k_applied: int,
+        include_content: bool,
+    ) -> SearchResponse:
+        """Shape raw retriever hits into a response within the server's limits."""
         hits = [self._to_hit(raw, include_content) for raw in raw_hits[:top_k_applied]]
         kept, truncated = _fit(hits, self._config.max_response_chars)
         return SearchResponse(
-            results=kept, mode=chosen, top_k_applied=top_k_applied, truncated=truncated
+            results=kept, mode=mode, top_k_applied=top_k_applied, truncated=truncated
         )
 
     def get_document(
@@ -257,6 +293,19 @@ class RetrievalService:
             content_truncated=content_truncated,
             metadata=self._metadata(raw),
         )
+
+
+def search_with(
+    retriever: ScopedRetriever,
+    mode: SearchMode,
+    query: str,
+    *,
+    top_k: int,
+    filters: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Run ``query`` through the retriever method that implements ``mode``."""
+    method = getattr(retriever, _SEARCH_METHODS[mode])
+    return method(query, top_k=top_k, filters=filters)
 
 
 def _touches_denied_field(key: str, denylist: Sequence[str]) -> bool:
