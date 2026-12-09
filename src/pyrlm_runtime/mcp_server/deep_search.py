@@ -76,13 +76,6 @@ class DeadlineAdapter:
         self._cancel = cancel
         self.calls = 0
 
-    def check(self) -> None:
-        """Raise :class:`PipelineStopped` when cancelled or past the deadline."""
-        if self._cancel is not None and self._cancel.is_set():
-            raise PipelineStopped("cancelled")
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise PipelineStopped("deadline exceeded")
-
     def complete(
         self,
         messages: list[dict[str, str]],
@@ -90,7 +83,10 @@ class DeadlineAdapter:
         max_tokens: int = 512,
         temperature: float = 0.0,
     ) -> ModelResponse:
-        self.check()
+        if self._cancel is not None and self._cancel.is_set():
+            raise PipelineStopped("cancelled")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise PipelineStopped("deadline exceeded")
         self.calls += 1
         return self._adapter.complete(messages, max_tokens=max_tokens, temperature=temperature)
 
@@ -145,7 +141,7 @@ class DeepSearchService:
         self._cache = FileCache(config.cache_dir) if config.cache_dir else None
         self._cache_namespace = f"pyrlm-mcp-deep-search:{getattr(adapter, 'model', None)}"
 
-    def clamp_effort(self, effort: str | None) -> Effort:
+    def _clamp_effort(self, effort: str | None) -> Effort:
         """The requested effort, or the default, capped at the configured maximum.
 
         Raises:
@@ -177,7 +173,7 @@ class DeepSearchService:
         started = time.monotonic()
         chosen = self._retrieval.check_request(query, mode, filters)
         top_k_applied = self._retrieval.clamp_top_k(top_k)
-        effort_applied = self.clamp_effort(effort)
+        effort_applied = self._clamp_effort(effort)
         profile = EFFORT_PROFILES[effort_applied]
         llm = DeadlineAdapter(
             self._adapter, deadline=started + self._config.deep_search_timeout_s, cancel=cancel
@@ -247,7 +243,5 @@ class DeepSearchService:
         def run(text: str) -> list[dict[str, Any]]:
             return search_with(self._fanout, mode, text, top_k=top_n, filters=filters)
 
-        if len(queries) == 1:
-            return [run(queries[0])]
         with ThreadPoolExecutor(max_workers=len(queries)) as executor:
             return list(executor.map(run, queries))

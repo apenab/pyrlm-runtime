@@ -110,16 +110,12 @@ class TestFromEnv:
 
 class TestLLMConfig:
     def test_no_llm_by_default(self):
-        config = ServerConfig.from_env({})
-
-        assert config.has_llm is False
-        assert build_adapter(config) is None
+        assert build_adapter(ServerConfig.from_env({})) is None
 
     def test_llm_model_alone_selects_openai_compat(self):
         config = ServerConfig.from_env({P + "LLM_MODEL": "gpt-x"})
 
         assert config.llm_provider == "openai_compat"
-        assert config.has_llm is True
 
     def test_parses_deep_search_settings(self):
         config = ServerConfig.from_env(

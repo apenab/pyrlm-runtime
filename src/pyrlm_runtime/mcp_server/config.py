@@ -127,11 +127,6 @@ class ServerConfig(BaseModel):
         return self
 
     @property
-    def has_llm(self) -> bool:
-        """True when the configuration describes an LLM."""
-        return self.llm_provider is not None or self.adapter_factory is not None
-
-    @property
     def default_search_mode(self) -> SearchMode:
         return self.search_modes[0]
 
