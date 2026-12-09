@@ -1,0 +1,97 @@
+# G2 pre-registration: python vs monty REPL backends
+
+Gate G2 of RFC-0001 (`docs/MCP-SERVER-RFC.md`, section 10) decides whether the
+`rlm_run` MCP tool (layer L3, PR-C) ships. L3 runs `RLM.run` on the Monty sandbox
+only. This file fixes the hypothesis, the sample, the classifier and the decision
+rule **before any run**. Registered on 2026-12-09, before any run with a real model.
+
+## Hypothesis
+
+With configurable Monty limits (C-3) and the Monty prompt supplement (C-4), Monty
+completes the same tasks as `python` with a small overhead in steps, because its
+remaining restrictions (no `import`, no `class`) are rarely needed to search, read
+and aggregate.
+
+## Sample
+
+- **Queries:** the 54 queries in `queries.json` (18 `search`, 18 `read`,
+  18 `aggregate`), over the 18 documents of `corpus.json` (6 city profiles,
+  6 device sheets, 6 meeting notes, all fictional). The corpus is passed as
+  `Context.from_documents`: the model searches it with `ctx.find`, reads it with
+  `ctx.get_document` / `P`, and may call sub-LLMs.
+- **Frozen files** (`tests/test_bench_g2.py` fails if they change without this
+  file changing too):
+
+  | File | sha256 |
+  |---|---|
+  | `queries.json` | `c2312a729729e55de134ff65996802b68f263da085f1ef3267f63ff15ae64950` |
+  | `corpus.json` | `d89251ef5069beafca4592f852e482eeb2fe51b851d6f67db350ee0b3e45f429` |
+
+- **Pairing:** every query runs once on each backend. The arm that runs first
+  alternates by query, so provider drift does not favour one arm.
+
+## Fixed settings (both arms)
+
+| Setting | Value |
+|---|---|
+| Model | One model for both arms, recorded per run in the output (`model`) |
+| `Policy` | `max_steps=15`, `max_subcalls=40` |
+| `monty_limits` | `MontyLimits(max_duration_secs=120.0)` (the server's `RLM_CELL_TIMEOUT_S`); ignored by `python` |
+| Cache | Off: a cache that never hits (`NoCache`); any `cache_hit` step invalidates the run |
+| Everything else | `RLM` defaults (conversation history on, no recursion, temperature 0) |
+
+The constants live in `examples/bench_rlm_repl_backends.py` (`G2_*`).
+
+## Baseline
+
+There is no prior number to beat. The baseline is the `python` arm of the same
+run: same model, same queries, same settings, measured side by side.
+
+## Classifier (automatic, no manual judgement)
+
+A **cell** is a `repl_exec` or `sub_repl_exec` trace step. A cell is a **sandbox
+error** when `TraceStep.error` matches:
+
+```text
+ModuleNotFoundError|does not yet support|time limit exceeded|Cannot convert|NameError
+```
+
+A run **completes** when `trace.finish_reason == "completed"`. A run that raises
+counts as not completed.
+
+## Decision rule (pre-committed)
+
+L3 passes G2 if and only if both hold:
+
+- **(a)** Monty cells classified as sandbox errors are at most 10 % of all Monty cells.
+- **(b)** Monty's completion rate is at most 10 percentage points below `python`'s.
+
+The run is **invalid** (no decision; fix and rerun from scratch) when a query is
+missing on either arm, there are fewer than 50 queries, any step is a cache hit,
+or the arms used different models. Comparisons use exact fractions, so 10 % passes.
+
+If L3 does not pass, it is not published and D-9 is not relaxed. The result is
+recorded whatever it is. Answer accuracy (`correct`, expected answer contained in
+the output) is printed as a secondary metric and does not enter the rule.
+
+## How to run
+
+```bash
+LLM_API_KEY=... LLM_BASE_URL=... \
+  uv run python examples/bench_rlm_repl_backends.py g2 \
+  --provider openai_compat --model <model-id> \
+  --out examples/g2/results-<date>-<model-id>.jsonl
+```
+
+`--provider azure` uses `AzureOpenAIAdapter` and its environment variables. The
+script prints one line per run, both arms' metrics, the result of (a) and (b) and
+the verdict. Check the harness without a model:
+
+```bash
+uv run python examples/bench_rlm_repl_backends.py g2 --fake --fake-sandbox-every 10
+```
+
+## Result
+
+Pending. Record the command, model id, date, both arms' metrics and the verdict
+here and in `docs/MCP-SERVER-RFC.md` (G2).
