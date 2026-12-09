@@ -81,17 +81,25 @@ Comparisons use exact fractions, so exactly 10 % passes.
 
 ### Validity (amended 2026-12-09, before any real run)
 
-The outcome is one of `pass`, `fail` or `invalid`. The run is **invalid**, the
-rule is not evaluated and there is no decision, when any of these holds:
+The outcome is one of `pass`, `fail` or `invalid`. A verdict is given only when
+the run **proves** each statement below; anything not proven makes the run
+`invalid`, the rule is not evaluated and there is no decision. The script prints
+each statement as `[proven]` or `[NOT PROVEN]`.
 
-- a pre-registered query did not run exactly once on each arm, or there are
-  fewer than 50 queries;
-- **any run raised** (an API error, a timeout, a crash). The report also says
-  how many queries ran on both arms without raising. A crashed run has no cells,
-  so without this rule a run where every call fails would score 0/0 sandbox
-  errors and pass;
-- either arm executed **no cells** at all;
-- any step was a cache hit, or the arms used different models.
+- at least 50 queries;
+- every pre-registered query ran exactly once on each arm;
+- no run raised (an API error that escapes `RLM.run`, a crash). The report also
+  says how many queries ran on both arms without raising;
+- **every model call succeeded on both arms.** The harness wraps the adapter in
+  `MeteredAdapter`, which counts every exception from `complete()`, the one
+  method through which RLM calls the model: root calls, subcalls from
+  `llm_query` / `llm_batch` / `ask` on any thread, and recursive children. A
+  provider error inside a subcall does not make the run raise; it becomes an
+  ordinary cell error, so without this count a run whose sub-LLM calls all fail
+  can complete and pass;
+- no step came from a cache;
+- both arms used one model;
+- each arm executed at least one cell.
 
 An invalid run is fixed and rerun from scratch; it is never patched by rerunning
 only the failed queries. The script exits with 0 for `pass`, 1 for `fail` and 2

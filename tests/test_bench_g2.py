@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import re
 import sys
 from dataclasses import replace
@@ -215,44 +216,101 @@ def test_partial_crash_leaving_fewer_than_50_pairs_is_invalid(bench, g2):
     records = bench.run_g2(queries, context, make)
     result, _ = bench.verdict(records, queries)
     assert result.outcome == "invalid"
-    assert any("10 of 54 queries" in reason for reason in result.reasons)
-    assert not any(reason.startswith(("(a)", "(b)")) for reason in result.reasons)
+    assert any("10 of 54 queries" in statement for statement, _ in result.proofs)
+    assert result.reasons == []
+
+
+ROOT_CELL = "```python\nnote = llm_query('Summarize: ' + P[:100])\nprint(note)\n```"
 
 
 @pytest.fixture
-def unauthorized_endpoint(monkeypatch):
+def stub_endpoint(monkeypatch):
+    """Start a local chat endpoint. ``deny`` picks which calls get HTTP 401."""
+    import json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    class _Deny(BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
-            body = b'{"error": {"message": "invalid api key"}}'
-            self.send_response(401)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    from pyrlm_runtime.prompts import SUBCALL_SYSTEM_PROMPT
 
-        def log_message(self, *args):
-            pass
+    servers = []
 
-    server = HTTPServer(("127.0.0.1", 0), _Deny)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv("LLM_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
-    monkeypatch.setenv("LLM_API_KEY", "wrong")
-    yield
-    server.shutdown()
+    def start(deny):
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                messages = request["messages"]
+                is_subcall = messages[0]["content"].startswith(SUBCALL_SYSTEM_PROMPT[:40])
+                if deny == "all" or (deny == "subcalls" and is_subcall):
+                    status, payload = 401, {"error": {"message": "invalid api key"}}
+                else:
+                    if is_subcall:
+                        text = "a summary"
+                    elif any("[REPL Result]" in m["content"] for m in messages):
+                        text = "FINAL: done"
+                    else:
+                        text = ROOT_CELL
+                    status, payload = (
+                        200,
+                        {
+                            "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                            "usage": {
+                                "prompt_tokens": 9,
+                                "completion_tokens": 1,
+                                "total_tokens": 10,
+                            },
+                        },
+                    )
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        monkeypatch.setenv("LLM_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("LLM_API_KEY", "key")
+
+    yield start
+    for server in servers:
+        server.shutdown()
 
 
-def test_a_run_where_every_call_is_rejected_is_invalid(
-    bench, unauthorized_endpoint, tmp_path, capsys
-):
+def _real_cli(bench, tmp_path, capsys):
     out = tmp_path / "r.jsonl"
     code = bench.main_g2(["--provider", "openai_compat", "--model", "x", "--out", str(out)])
-    report = capsys.readouterr().out
+    return code, out, capsys.readouterr().out
+
+
+def test_a_run_where_every_call_is_rejected_is_invalid(bench, stub_endpoint, tmp_path, capsys):
+    stub_endpoint("all")
+    code, out, report = _real_cli(bench, tmp_path, capsys)
     assert code == bench.EXIT_CODES["invalid"] != 0
     assert len(out.read_text().splitlines()) == 108
     assert bench.VERDICT_LINES["invalid"] in report
     assert "PASSES" not in report
-    assert ": pass" not in report
+
+
+def test_failed_subcalls_alone_make_the_run_invalid(bench, stub_endpoint, tmp_path, capsys):
+    stub_endpoint("subcalls")
+    code, out, report = _real_cli(bench, tmp_path, capsys)
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    # No run raised and every run completed: the failures hide in cell errors.
+    assert all(r["exception"] is None and r["finish_reason"] == "completed" for r in records)
+    assert all(r["provider_errors"] >= 1 for r in records)
+    assert code == bench.EXIT_CODES["invalid"]
+    assert "[NOT PROVEN] every model call succeeded" in report
+    assert "PASSES" not in report
+
+
+def test_a_clean_real_run_gets_a_verdict(bench, stub_endpoint, tmp_path, capsys):
+    stub_endpoint("none")
+    code, _, report = _real_cli(bench, tmp_path, capsys)
+    assert "NOT PROVEN" not in report
+    assert code == bench.EXIT_CODES["pass"]
+    assert bench.VERDICT_LINES["pass"] in report

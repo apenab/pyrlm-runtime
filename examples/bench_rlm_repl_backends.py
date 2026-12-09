@@ -46,6 +46,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -360,6 +361,34 @@ class NoCache(FileCache):
         return None
 
 
+class MeteredAdapter:
+    """Counts the exceptions raised by ``complete()``.
+
+    ``complete()`` is the only method of the adapter protocol, and RLM reaches
+    the model only through it: root calls, the max-steps summary, compaction,
+    every ``llm_query`` / ``llm_batch`` / ``ask`` subcall (on any thread) and
+    recursive children, which inherit this adapter. A provider error inside a
+    subcall becomes an ordinary cell error in the trace, so only this count
+    proves that every model call succeeded.
+    """
+
+    def __init__(self, inner: ModelAdapter) -> None:
+        self.inner = inner
+        self.failures = 0
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        try:
+            return self.inner.complete(messages, **kwargs)
+        except Exception:
+            with self._lock:
+                self.failures += 1
+            raise
+
+
 @dataclass
 class G2Record:
     query_id: str
@@ -375,6 +404,7 @@ class G2Record:
     sandbox_error_cells: int = 0
     cache_hits: int = 0
     tokens: int = 0
+    provider_errors: int = 0
     exception: str | None = None
 
 
@@ -386,6 +416,7 @@ class ArmSummary:
     cells: int
     sandbox_error_cells: int
     exceptions: int
+    provider_errors: int
     tokens: int
 
     @property
@@ -409,6 +440,8 @@ VERDICT_LINES: dict[Outcome, str] = {
 @dataclass
 class G2Verdict:
     outcome: Outcome
+    # (statement, proven). The rule is evaluated only when every one is proven.
+    proofs: list[tuple[str, bool]]
     reasons: list[str]
 
 
@@ -433,8 +466,9 @@ def run_g2_cell(
     context: Context,
     make_adapter: Callable[[dict[str, Any], str], ModelAdapter],
 ) -> G2Record:
-    adapter = make_adapter(query, backend)
-    model = str(getattr(adapter, "model", None) or type(adapter).__name__)
+    inner = make_adapter(query, backend)
+    model = str(getattr(inner, "model", None) or type(inner).__name__)
+    adapter = MeteredAdapter(inner)
     rlm = RLM(
         adapter=adapter,
         policy=Policy(max_steps=G2_MAX_STEPS, max_subcalls=G2_MAX_SUBCALLS),
@@ -452,6 +486,7 @@ def run_g2_cell(
             backend=backend,
             model=model,
             elapsed_s=time.perf_counter() - started,
+            provider_errors=adapter.failures,
             exception=f"{type(exc).__name__}: {exc}",
         )
     cells = [step for step in trace.steps if step.kind in CELL_KINDS]
@@ -469,6 +504,7 @@ def run_g2_cell(
         sandbox_error_cells=sum(is_sandbox_error(step.error) for step in cells),
         cache_hits=sum(step.cache_hit for step in trace.steps),
         tokens=trace.total_tokens,
+        provider_errors=adapter.failures,
     )
 
 
@@ -500,38 +536,52 @@ def summarize(records: list[G2Record], backend: str) -> ArmSummary:
         cells=sum(r.cells for r in arm),
         sandbox_error_cells=sum(r.sandbox_error_cells for r in arm),
         exceptions=sum(r.exception is not None for r in arm),
+        provider_errors=sum(r.provider_errors for r in arm),
         tokens=sum(r.tokens for r in arm),
     )
 
 
+def validity_proofs(
+    records: list[G2Record],
+    queries: list[dict[str, Any]],
+    arms: dict[str, ArmSummary],
+) -> list[tuple[str, bool]]:
+    ran = sorted((r.query_id, r.backend) for r in records)
+    expected = sorted((q["id"], b) for q in queries for b in BACKENDS)
+    raised = sum(arm.exceptions for arm in arms.values())
+    paired = len(queries) - len({r.query_id for r in records if r.exception is not None})
+    failed = {backend: arm.provider_errors for backend, arm in arms.items()}
+    cache_hits = sum(r.cache_hits for r in records)
+    models = sorted({r.model for r in records})
+    cells = {backend: arm.cells for backend, arm in arms.items()}
+    return [
+        (f"at least 50 queries ({len(queries)})", len(queries) >= 50),
+        ("every query ran exactly once on each arm", ran == expected),
+        (
+            f"no run raised ({raised} did; {paired} of {len(queries)} queries"
+            " ran on both arms without raising)",
+            raised == 0,
+        ),
+        (
+            f"every model call succeeded on both arms (failed: {failed})",
+            not any(failed.values()),
+        ),
+        (f"no step came from a cache ({cache_hits} did)", cache_hits == 0),
+        (f"one model for both arms ({models})", len(models) == 1),
+        (f"each arm executed a cell ({cells})", all(cells.values())),
+    ]
+
+
 def verdict(
-    records: list[G2Record], queries: list[dict[str, Any]]
+    records: list[G2Record],
+    queries: list[dict[str, Any]],
 ) -> tuple[G2Verdict, dict[str, ArmSummary]]:
     arms = {backend: summarize(records, backend) for backend in BACKENDS}
-    reasons: list[str] = []
-    expected_pairs = {(q["id"], b) for q in queries for b in BACKENDS}
-    got_pairs = {(r.query_id, r.backend) for r in records}
-    if got_pairs != expected_pairs or len(records) != len(expected_pairs):
-        reasons.append("INVALID: not every pre-registered query ran once on each backend")
-    if len(queries) < 50:
-        reasons.append(f"INVALID: {len(queries)} queries, the pre-registration requires >= 50")
-    if any(r.cache_hits for r in records):
-        reasons.append("INVALID: a subcall was served from the cache")
-    if len({r.model for r in records}) > 1:
-        reasons.append("INVALID: the arms did not use the same model")
-    crashed = [r for r in records if r.exception is not None]
-    if crashed:
-        paired = len(queries) - len({r.query_id for r in crashed})
-        reasons.append(
-            f"INVALID: {len(crashed)} runs raised ({crashed[0].exception});"
-            f" {paired} of {len(queries)} queries ran on both arms without raising"
-        )
-    for backend, arm in arms.items():
-        if arm.cells == 0:
-            reasons.append(f"INVALID: the {backend} arm executed no cells")
-    if reasons:
-        return G2Verdict(outcome="invalid", reasons=reasons), arms
+    proofs = validity_proofs(records, queries, arms)
+    if not all(proven for _, proven in proofs):
+        return G2Verdict(outcome="invalid", proofs=proofs, reasons=[]), arms
 
+    reasons: list[str] = []
     py, mo = arms["python"], arms["monty"]
     rule_a = mo.sandbox_error_rate <= MAX_SANDBOX_ERROR_RATE
     drop = py.completion_rate - mo.completion_rate
@@ -544,7 +594,8 @@ def verdict(
         f"(b) completion drop {float(py.completion_rate):.1%} - {float(mo.completion_rate):.1%}"
         f" = {float(drop) * 100:.1f} points <= 10: {'pass' if rule_b else 'FAIL'}"
     )
-    return G2Verdict(outcome="pass" if rule_a and rule_b else "fail", reasons=reasons), arms
+    outcome: Outcome = "pass" if rule_a and rule_b else "fail"
+    return G2Verdict(outcome=outcome, proofs=proofs, reasons=reasons), arms
 
 
 def format_g2_report(
@@ -552,14 +603,20 @@ def format_g2_report(
 ) -> str:
     lines = [
         f"{'arm':<8} {'runs':>5} {'completed':>10} {'correct':>8} {'cells':>6}"
-        f" {'sandbox err':>12} {'exceptions':>11} {'tokens':>10}",
+        f" {'sandbox err':>12} {'raised':>7} {'call errors':>12} {'tokens':>10}",
     ]
     for backend, arm in arms.items():
         lines.append(
             f"{backend:<8} {arm.runs:>5} {float(arm.completion_rate):>10.1%}"
-            f" {arm.correct:>8} {arm.cells:>6}"
-            f" {float(arm.sandbox_error_rate):>12.1%} {arm.exceptions:>11} {arm.tokens:>10}"
+            f" {arm.correct:>8} {arm.cells:>6} {float(arm.sandbox_error_rate):>12.1%}"
+            f" {arm.exceptions:>7} {arm.provider_errors:>12} {arm.tokens:>10}"
         )
+    lines.append("")
+    lines.append("Validity:")
+    lines.extend(
+        f"  [{'proven' if proven else 'NOT PROVEN'}] {statement}"
+        for statement, proven in result.proofs
+    )
     lines.append("")
     lines.extend(result.reasons)
     if self_check:
