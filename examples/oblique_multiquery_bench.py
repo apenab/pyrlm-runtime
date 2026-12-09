@@ -281,7 +281,10 @@ def evaluate_one(
         # BM25 × N rewrites (+ original query if v2 behavior enabled)
         searches = rewrites[:]
         if args.include_original and query_text not in searches:
-            searches.append(query_text)
+            if args.original_first:
+                searches.insert(0, query_text)
+            else:
+                searches.append(query_text)
         for r in searches:
             pool = bm25.search(query_id, r, args.per_rewrite_top_n)
             pools_per_rewrite.append(pool)
@@ -436,6 +439,19 @@ def main() -> None:
         "Palanca 1 v1 behavior). Default: include original as extra BM25 search.",
     )
     parser.add_argument(
+        "--original-first",
+        action="store_true",
+        help="Search the original query first instead of last, as the MCP server's "
+        "deep_search does, so --union-cap never drops its hits.",
+    )
+    parser.add_argument(
+        "--generic-prompt",
+        action="store_true",
+        help="Use the MCP server's domain-agnostic rewrite prompt "
+        "(pyrlm_runtime.mcp_server.prompts.REWRITE_PROMPT; needs the mcp extra) "
+        "instead of the Math-oblique one.",
+    )
+    parser.add_argument(
         "--rerank-window-size",
         type=int,
         default=20,
@@ -501,10 +517,14 @@ def main() -> None:
     print("Building in-memory BM25 index …")
     bm25 = InMemoryBM25(corpus, excluded_ids)
 
+    if args.generic_prompt:
+        from pyrlm_runtime.mcp_server.prompts import REWRITE_PROMPT, render_rewrite_prompt
+
+        rewrite_prompt = render_rewrite_prompt(REWRITE_PROMPT, args.n_rewrites)
+    else:
+        rewrite_prompt = _make_rewriter_system_prompt(args.n_rewrites)
     rewriter = QueryRewriter(
-        build_rewriter_adapter(args),
-        n=args.n_rewrites,
-        system_prompt=_make_rewriter_system_prompt(args.n_rewrites),
+        build_rewriter_adapter(args), n=args.n_rewrites, system_prompt=rewrite_prompt
     )
 
     cache: FileCache | None = None
@@ -664,6 +684,9 @@ def main() -> None:
             "per_rewrite_top_n": args.per_rewrite_top_n,
             "bm25_top_n": args.bm25_top_n,
             "union_cap": args.union_cap,
+            "include_original": args.include_original,
+            "original_first": args.original_first,
+            "generic_prompt": args.generic_prompt,
             "top_k": args.top_k,
             "rerank_window_size": args.rerank_window_size,
             "rerank_step": args.rerank_step,
