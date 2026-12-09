@@ -4,7 +4,8 @@ Gate G2 of RFC-0001 (`docs/MCP-SERVER-RFC.md`, section 10) decides whether the
 `rlm_run` MCP tool (layer L3, PR-C) ships. L3 runs `RLM.run` on the Monty sandbox
 only. This file fixes the hypothesis, the sample, the classifier and the decision
 rule **before any run**. Registered on 2026-12-09 and amended the same day
-(validity rule), both before any run with a real model.
+(validity rule, classifier note, pinned prompt supplement), both before any run
+with a real model.
 
 ## Hypothesis
 
@@ -27,6 +28,9 @@ and aggregate.
   |---|---|
   | `queries.json` | `c2312a729729e55de134ff65996802b68f263da085f1ef3267f63ff15ae64950` |
   | `corpus.json` | `d89251ef5069beafca4592f852e482eeb2fe51b851d6f67db350ee0b3e45f429` |
+  | `MONTY_SYSTEM_PROMPT_SUPPLEMENT` (UTF-8 text, `pyrlm_runtime.prompts`) | `90d3057b8c9a4f2280fbd65e4d3b52a0692e85a351d45e18d50b8fc13b7f170a` |
+
+  The supplement is pinned because it is part of what the monty arm is shown.
 
 - **Pairing:** every query runs once on each backend. The arm that runs first
   alternates by query, so provider drift does not favour one arm.
@@ -56,6 +60,12 @@ error** when `TraceStep.error` matches:
 ```text
 ModuleNotFoundError|does not yet support|time limit exceeded|Cannot convert|NameError
 ```
+
+The regex is the one RFC-0001 pre-registered and stays as is. It does not match
+every sandbox failure: on pydantic-monty 0.0.7 a `lambda` stored in one cell and
+called in a later one fails with `TypeError: object is not callable`, and an OS
+call such as `os.getenv` fails with `NotImplementedError`. Neither is counted by
+(a); they reach the result only through the completion metric (b).
 
 A run **completes** when `trace.finish_reason == "completed"`. A run that raises
 counts as not completed.

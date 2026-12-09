@@ -55,9 +55,22 @@ def test_recursive_subcall_gets_the_supplement(tmp_path, recursion_impl):
 @pytest.mark.parametrize(
     "code, error",
     [
-        ("import re", "ModuleNotFoundError"),
-        ("import json", "ModuleNotFoundError"),
+        *[
+            (f"import {module}", "ModuleNotFoundError")
+            for module in (
+                "re json math collections datetime itertools functools random time"
+                " socket subprocess"
+            ).split()
+        ],
         ("from datetime import date", "ModuleNotFoundError"),
+        ("import os\nos.getenv('HOME')", "NotImplementedError"),
+        ("import os\nos.environ", "NotImplementedError"),
+        ("from pathlib import Path\nPath('f').read_text()", "NotImplementedError"),
+        ("from pathlib import Path\nPath('f').write_text('x')", "NotImplementedError"),
+        ("from pathlib import Path\nPath('f').exists()", "NotImplementedError"),
+        ("import os\nos.system('ls')", "AttributeError"),
+        ("import os\nos.listdir('.')", "AttributeError"),
+        ("import sys\nsys.argv", "AttributeError"),
         ("class A:\n    pass", "does not yet support class"),
         ("with x as f:\n    pass", "does not yet support context managers"),
         ("def g():\n    yield 1", "does not yet support yield"),
@@ -74,12 +87,17 @@ def test_stated_restrictions_hold(code, error):
     assert result.error is not None and error in result.error
 
 
+@pytest.mark.parametrize("module", ["sys", "os", "typing", "asyncio", "pathlib"])
+def test_the_modules_the_supplement_names_do_import(module):
+    assert MontyREPL().exec(f"import {module}").error is None
+
+
 def test_def_and_lambda_do_not_survive_the_cell():
     repl = MontyREPL()
     assert repl.exec("def f(x):\n    return x + 1\nprint(f(1))").stdout.strip() == "2"
     assert "NameError" in (repl.exec("f(1)").error or "")
     assert repl.exec("g = lambda x: x + 1\nprint(g(1))").stdout.strip() == "2"
-    assert repl.exec("g(1)").error is not None
+    assert repl.exec("g(1)").error == "TypeError: object is not callable"
 
 
 def test_suggested_alternatives_work():

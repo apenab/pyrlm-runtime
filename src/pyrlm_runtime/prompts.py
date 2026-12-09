@@ -171,9 +171,9 @@ MONTY_SYSTEM_PROMPT_SUPPLEMENT = """
 ## Sandbox rules (this REPL is a restricted Python interpreter)
 
 Your code runs in a sandboxed subset of Python. These rules override any example above:
-- No imports. `import re`, `import json`, `from datetime import ...` and every other import fail with ModuleNotFoundError. Use str methods (split, find, strip, startswith, replace, lower), `in`, comprehensions, and builtins such as len, sorted, sum, min, max, int, float, str, enumerate, zip. For regex search over the context, call ctx.find(pattern, regex=True), which runs outside the sandbox.
+- Almost no imports. re, json, math, collections, datetime, itertools, functools, random, time and the rest of the standard library fail with ModuleNotFoundError. sys, os, typing, asyncio and pathlib import, but give no environment or file access: os.getenv, os.environ and Path.read_text/write_text/exists raise NotImplementedError. Use str methods (split, find, strip, startswith, replace, lower), `in`, comprehensions, and builtins such as len, sorted, sum, min, max, int, float, str, enumerate, zip. For regex search over the context, call ctx.find(pattern, regex=True), which runs outside the sandbox.
 - No `class` definitions. Use dicts and lists.
-- A `def` or a `lambda` exists only inside the cell that defines it. In a later cell the name is undefined, so define helper functions in the same cell that calls them.
+- Functions do not survive to a later cell. A `def` is undefined there (NameError). A `lambda` stored in a variable becomes a string there, so calling it raises "TypeError: object is not callable". Define helper functions in the same cell that calls them.
 - Not supported: `with` statements, `yield`/generators, `match` statements.
 - Not available: open() and file access, getattr, eval, exec, __import__.
 - Each cell has a wall-clock time limit that includes the time spent waiting for llm_query, ask and other helper calls. A cell that exceeds it fails with "time limit exceeded" and its assignments are lost. Keep slow work in small cells, and send many prompts with one llm_batch call instead of a loop of llm_query calls.

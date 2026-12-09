@@ -36,11 +36,15 @@ def g2(bench):
     return bench.load_g2()
 
 
-def test_preregistered_files_are_frozen():
+def test_preregistered_inputs_are_frozen():
+    from pyrlm_runtime.prompts import MONTY_SYSTEM_PROMPT_SUPPLEMENT
+
     prereg = (G2_DIR / "PREREGISTRATION.md").read_text(encoding="utf-8")
-    for name in ("queries.json", "corpus.json"):
-        digest = hashlib.sha256((G2_DIR / name).read_bytes()).hexdigest()
-        assert re.search(rf"`{re.escape(name)}` \| `{digest}`", prereg), (
+    pinned = {name: (G2_DIR / name).read_bytes() for name in ("queries.json", "corpus.json")}
+    pinned["MONTY_SYSTEM_PROMPT_SUPPLEMENT"] = MONTY_SYSTEM_PROMPT_SUPPLEMENT.encode("utf-8")
+    for name, content in pinned.items():
+        digest = hashlib.sha256(content).hexdigest()
+        assert re.search(rf"`{re.escape(name)}`[^|]*\| `{digest}`", prereg), (
             f"{name} changed after pre-registration"
         )
 

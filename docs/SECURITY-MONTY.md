@@ -39,8 +39,14 @@ monty.run(external_functions=dict(self._external_fns), limits=..., ...)
 
 El código del modelo, corriendo en Monty:
 
-- **No puede importar módulos** — no hay `import os`, `socket`, `subprocess`. No
-  existe el sistema de imports.
+- **Casi no puede importar módulos.** `socket`, `subprocess`, `re`, `json` y el
+  resto de la biblioteca estándar no existen (`ModuleNotFoundError`). Monty sí
+  acepta `import sys`, `os`, `typing`, `asyncio` y `pathlib` (comprobado con
+  pydantic-monty 0.0.7), pero sin acceso al sistema: `os.getenv`, `os.environ`,
+  `Path.read_text`, `Path.write_text` y `Path.exists` lanzan
+  `NotImplementedError`, porque Monty solo las ejecuta a través del callback
+  `os=` de `Monty.run` y `MontyREPL` no lo pasa. `os.system`, `os.listdir` y
+  `sys.argv` no existen. `tests/test_monty_prompt.py` comprueba cada caso.
 - **Sin acceso al sistema de ficheros** — no puede abrir, leer ni escribir
   archivos.
 - **Sin acceso a red** — no puede abrir sockets ni hacer peticiones.
@@ -138,7 +144,7 @@ lo publique.
 │  Código generado por el LLM                         │
 │        │ se ejecuta dentro de ↓                     │
 │  ┌─ Sandbox Monty (intérprete Rust) ─────────────┐  │
-│  │  sin import · sin FS · sin red · sin shell     │  │
+│  │  imports sin SO · sin FS · sin red · sin shell │  │
 │  │  sin acceso a la memoria del proceso anfitrión │  │
 │  │  límites de CPU/memoria/recursión              │  │
 │  │       │ única salida ↓                         │  │
@@ -151,9 +157,10 @@ lo publique.
 
 **Mensaje para seguridad:** el código no confiable (el del LLM) nunca se ejecuta
 como Python en nuestro proceso; corre en un intérprete Rust aislado sin sistema
-de ficheros, sin red, sin imports y sin shell. Lo único que toca el mundo
-exterior es una lista explícita y auditable de funciones que nosotros decidimos
-exponer, y cuyo alcance hoy es: llamar al propio LLM, leer texto ya cargado en
-memoria y, con `retriever`, leer del índice configurado. La vía de control de seguridad, por tanto, es **revisar y restringir esa
+de ficheros, sin red, sin módulos con acceso al sistema y sin shell. Lo único
+que toca el mundo exterior es una lista explícita y auditable de funciones que
+nosotros decidimos exponer, y cuyo alcance hoy es: llamar al propio LLM, leer
+texto ya cargado en memoria y, con `retriever`, leer del índice configurado. La
+vía de control de seguridad, por tanto, es **revisar y restringir esa
 allowlist** — no "confiar en lo que escriba el modelo".
 
