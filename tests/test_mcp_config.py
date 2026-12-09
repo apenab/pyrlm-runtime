@@ -167,22 +167,12 @@ class TestLLMConfig:
         with pytest.raises(ConfigError):
             ServerConfig.from_env(env)
 
-    def test_base_url_falls_back_to_the_variables_the_adapters_read(self):
-        assert ServerConfig.from_env({}).llm_base_url == "https://api.openai.com/v1"
+    def test_base_url_is_read_only_from_the_prefixed_variable(self):
+        ambient = {"OPENAI_BASE_URL": "http://openai", "LLM_BASE_URL": "http://llm"}
+
+        assert ServerConfig.from_env(ambient).llm_base_url == "https://api.openai.com/v1"
         assert (
-            ServerConfig.from_env({"OPENAI_BASE_URL": "http://openai"}).llm_base_url
-            == "http://openai"
-        )
-        assert (
-            ServerConfig.from_env(
-                {"OPENAI_BASE_URL": "http://openai", "LLM_BASE_URL": "http://llm"}
-            ).llm_base_url
-            == "http://llm"
-        )
-        assert (
-            ServerConfig.from_env(
-                {"LLM_BASE_URL": "http://llm", P + "LLM_BASE_URL": "http://mine"}
-            ).llm_base_url
+            ServerConfig.from_env({**ambient, P + "LLM_BASE_URL": "http://mine"}).llm_base_url
             == "http://mine"
         )
 
@@ -233,10 +223,20 @@ class TestSecrets:
         assert secrets.llm_api_key == "llm-SECRET"
         assert "SECRET" not in repr(secrets)
 
-    def test_llm_key_falls_back_to_the_variables_the_adapters_read(self):
-        assert Secrets.from_env({"OPENAI_API_KEY": "a"}).llm_api_key == "a"
-        assert Secrets.from_env({"OPENAI_API_KEY": "a", "LLM_API_KEY": "b"}).llm_api_key == "b"
-        assert Secrets.from_env({}).llm_api_key is None
+    def test_ambient_openai_key_is_not_sent_to_another_llm_host(self):
+        # Regression: OPENAI_API_KEY used to be the fallback key for any base URL.
+        env = {
+            "OPENAI_API_KEY": "sk-openai-SECRET",
+            "LLM_API_KEY": "llm-SECRET",
+            P + "LLM_MODEL": "m",
+            P + "LLM_BASE_URL": "https://llm.other-vendor.example/v1",
+        }
+
+        adapter = build_adapter(ServerConfig.from_env(env), Secrets.from_env(env))
+
+        assert Secrets.from_env(env).llm_api_key is None
+        assert "Authorization" not in adapter.headers
+        adapter.close()
 
     def test_llm_key_stays_out_of_the_adapter_repr(self):
         adapter = build_adapter(ServerConfig.from_env(self.ENV), Secrets.from_env(self.ENV))

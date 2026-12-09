@@ -140,9 +140,9 @@ class ServerConfig(BaseModel):
         ``SEARCH_MODES``, an Elasticsearch retriever with no
         ``EMBEDDING_MODEL`` publishes only the ``lexical`` mode. ``LLM_MODEL``
         without ``LLM_PROVIDER`` or ``ADAPTER_FACTORY`` selects the
-        ``openai_compat`` provider. Without ``PYRLM_MCP_LLM_BASE_URL`` the base
-        URL falls back to the unprefixed ``LLM_BASE_URL`` and then
-        ``OPENAI_BASE_URL``, the variables ``OpenAICompatAdapter`` reads.
+        ``openai_compat`` provider. The unprefixed ``LLM_BASE_URL`` and
+        ``OPENAI_BASE_URL`` are ignored, so an ambient value cannot redirect
+        the server's LLM key.
 
         Raises:
             ConfigError: a variable has an invalid value.
@@ -180,6 +180,7 @@ class ServerConfig(BaseModel):
             max_pages="MAX_PAGES",
             llm_provider="LLM_PROVIDER",
             llm_model="LLM_MODEL",
+            llm_base_url="LLM_BASE_URL",
             llm_call_timeout_s="LLM_CALL_TIMEOUT_S",
             adapter_factory="ADAPTER_FACTORY",
             deep_search_default_effort="DEEP_SEARCH_DEFAULT_EFFORT",
@@ -189,9 +190,6 @@ class ServerConfig(BaseModel):
             rewrite_prompt_file="REWRITE_PROMPT_FILE",
             cache_dir="CACHE_DIR",
         )
-        llm_base_url = env.text("LLM_BASE_URL") or env.raw("LLM_BASE_URL", "OPENAI_BASE_URL")
-        if llm_base_url is not None:
-            values["llm_base_url"] = llm_base_url
         if (
             "llm_model" in values
             and "llm_provider" not in values
@@ -236,14 +234,15 @@ class Secrets:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Secrets:
         """Read ``PYRLM_MCP_BEARER_TOKEN``, ``PYRLM_MCP_ES_API_KEY`` and ``PYRLM_MCP_LLM_API_KEY``.
 
-        Without ``PYRLM_MCP_LLM_API_KEY`` the LLM key falls back to ``LLM_API_KEY``
-        and then ``OPENAI_API_KEY``, the variables ``OpenAICompatAdapter`` reads.
+        The unprefixed ``LLM_API_KEY`` and ``OPENAI_API_KEY`` are ignored: an
+        ambient OpenAI key would otherwise go to whatever host
+        ``PYRLM_MCP_LLM_BASE_URL`` names.
         """
         env = _Env(os.environ if environ is None else environ)
         return cls(
             bearer_token=env.text("BEARER_TOKEN"),
             es_api_key=env.text("ES_API_KEY"),
-            llm_api_key=env.text("LLM_API_KEY") or env.raw("LLM_API_KEY", "OPENAI_API_KEY"),
+            llm_api_key=env.text("LLM_API_KEY"),
         )
 
 
@@ -353,14 +352,6 @@ class _Env:
         if value is None or not value.strip():
             return None
         return value.strip()
-
-    def raw(self, *names: str) -> str | None:
-        """First non-blank value among unprefixed variables, such as ``OPENAI_API_KEY``."""
-        for name in names:
-            value = self._environ.get(name)
-            if value is not None and value.strip():
-                return value.strip()
-        return None
 
     def present(self, **names: str) -> dict[str, str]:
         found = {key: self.text(var) for key, var in names.items()}

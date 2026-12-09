@@ -126,8 +126,8 @@ Without an LLM, `deep_search` is not published and nothing else changes.
 |---|---|---|
 | `LLM_PROVIDER` | `openai_compat` when `LLM_MODEL` is set | `openai_compat`: any OpenAI-compatible chat completions endpoint |
 | `LLM_MODEL` | none | Model id. Required with `LLM_PROVIDER` |
-| `LLM_BASE_URL` | `LLM_BASE_URL`, then `OPENAI_BASE_URL`, then `https://api.openai.com/v1` | Endpoint base URL. Without the prefix, the server reads the variables `OpenAICompatAdapter` reads |
-| `LLM_API_KEY` | `LLM_API_KEY`, then `OPENAI_API_KEY` | API key. Secret. The unprefixed fallbacks are the variables `OpenAICompatAdapter` reads |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | Endpoint base URL |
+| `LLM_API_KEY` | none | API key, sent only to `LLM_BASE_URL`. Secret |
 | `LLM_CALL_TIMEOUT_S` | `60` | Time limit of one LLM call. `openai_compat` makes one attempt per call, with no retries |
 | `ADAPTER_FACTORY` | none | `pkg.module:callable` that returns a `ModelAdapter`, for any other provider (Azure OpenAI included). Called once, with no arguments. Exclusive with `LLM_PROVIDER`. The adapter owns its retries and timeouts |
 | `DEEP_SEARCH_DEFAULT_EFFORT` | `low` | Effort when the client names none |
@@ -140,6 +140,11 @@ Without an LLM, `deep_search` is not published and nothing else changes.
 The server reads no other secret. The built-in retriever and the embedding
 provider still read the credentials they already read, such as
 `OPENAI_API_KEY` and Google application default credentials.
+
+The LLM settings are read only with the `PYRLM_MCP_` prefix. The server ignores
+the unprefixed `LLM_API_KEY`, `OPENAI_API_KEY`, `LLM_BASE_URL` and
+`OPENAI_BASE_URL` that `OpenAICompatAdapter` reads, so a key already in the
+environment for another tool is never sent to the host `LLM_BASE_URL` names.
 
 The command line builds the retriever and the LLM adapter at start-up. A
 missing `elasticsearch` package, a factory that does not load, an unreadable

@@ -218,6 +218,11 @@ manda esto:
   `DEEP_SEARCH_TIMEOUT_S`. Además, el handler corta con error a
   `DEEP_SEARCH_TIMEOUT_S + LLM_CALL_TIMEOUT_S`, por si un adapter de `ADAPTER_FACTORY`
   no respeta su timeout.
+- **N17 (difiere de §7).** El servidor **no** lee `LLM_API_KEY`, `OPENAI_API_KEY`,
+  `LLM_BASE_URL` ni `OPENAI_BASE_URL` sin prefijo: con `PYRLM_MCP_LLM_BASE_URL` apuntando
+  a otro proveedor, una `OPENAI_API_KEY` del entorno acabaría enviada a ese host. Solo
+  `PYRLM_MCP_LLM_API_KEY` y `PYRLM_MCP_LLM_BASE_URL`
+  (`test_ambient_openai_key_is_not_sent_to_another_llm_host`).
 - **Sin verificar en PR-B:** S3 (no se usa `report_progress`) y S10 (timeout real del
   cliente: T-B8).
 
