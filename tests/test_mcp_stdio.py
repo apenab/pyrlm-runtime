@@ -144,3 +144,25 @@ async def test_official_client_completes_a_session_with_a_noisy_retriever(server
 
     assert sorted(tool.name for tool in tools) == ["get_document", "get_pages", "search"]
     assert result.is_error is False
+
+
+async def test_official_client_calls_deep_search_over_stdio(server_env):
+    env = {**server_env, "PYRLM_MCP_ADAPTER_FACTORY": "_mcp_fakes:make_llm"}
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "pyrlm_runtime.mcp_server"], env=env
+    )
+    with anyio.fail_after(10):
+        async with Client(params) as client:
+            tools = (await client.list_tools()).tools
+            result = await client.call_tool(
+                "deep_search", {"query": "revenue", "effort": "medium", "top_k": 3}
+            )
+
+    assert "deep_search" in {tool.name for tool in tools}
+    assert result.is_error is False
+    payload = result.structured_content
+    assert payload["diagnostics"]["effort_applied"] == "medium"
+    assert payload["diagnostics"]["rewrites"] == ["revenue costs", "north region revenue"]
+    assert payload["diagnostics"]["llm_calls"] == 2
+    assert payload["diagnostics"]["degraded"] is None
+    assert len(payload["results"]) == 3

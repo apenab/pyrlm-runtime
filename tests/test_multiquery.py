@@ -91,6 +91,12 @@ def test_rewriter_empty_response_returns_empty():
     assert result == []
 
 
+@pytest.mark.parametrize("response", ['{"rewrites": []}', '{"rewrites": ["", "  "]}'])
+def test_rewriter_json_with_no_rewrites_returns_empty(response):
+    # Regression: the line fallback used to return the JSON line as a rewrite.
+    assert _make_rewriter(response).rewrite("q") == []
+
+
 def test_rewriter_calls_counter_increments():
     rw = _make_rewriter('{"rewrites": ["x"]}', n=1)
     rw.rewrite("q1")

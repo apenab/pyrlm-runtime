@@ -1,7 +1,7 @@
 """Configuration of the MCP server.
 
 :class:`ServerConfig` holds every non-secret setting and serialises to JSON.
-Secrets (the bearer token and the Elasticsearch API key) live in
+Secrets (the bearer token and the Elasticsearch and LLM API keys) live in
 :class:`Secrets`, which never serialises. :meth:`ServerConfig.from_env` and
 :meth:`Secrets.from_env` are the only functions that read the environment.
 """
@@ -18,14 +18,21 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from pyrlm_runtime import ElasticsearchRetriever, RetrieverProtocol
+from pyrlm_runtime.adapters import GenericChatAdapter, ModelAdapter
 
 ENV_PREFIX = "PYRLM_MCP_"
 
 Transport = Literal["stdio", "streamable-http"]
 SearchMode = Literal["hybrid", "lexical", "semantic"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LLMProvider = Literal["openai_compat"]
+Effort = Literal["low", "medium", "high"]
 
 ALL_SEARCH_MODES: tuple[SearchMode, ...] = ("hybrid", "lexical", "semantic")
+EFFORT_LEVELS: tuple[Effort, ...] = ("low", "medium", "high")
+"""Effort levels from cheapest to most expensive."""
+
+DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 
 
 class ConfigError(ValueError):
@@ -55,6 +62,9 @@ class ServerConfig(BaseModel):
     client's filters on every search, with the server's value winning; they
     narrow relevance and are not an access boundary, because reads by id skip
     them.
+
+    The LLM, which ``deep_search`` needs, is either ``llm_provider`` with
+    ``llm_model`` or an ``adapter_factory``. Its API key is in :class:`Secrets`.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -84,6 +94,20 @@ class ServerConfig(BaseModel):
     filterable_fields: tuple[str, ...] | None = None
     base_filters: dict[str, Any] = Field(default_factory=dict)
 
+    llm_provider: LLMProvider | None = None
+    llm_model: str | None = None
+    llm_base_url: str = DEFAULT_LLM_BASE_URL
+    llm_call_timeout_s: float = Field(default=60.0, gt=0)
+    adapter_factory: str | None = Field(
+        default=None, description='Dotted path "pkg.module:callable" returning a ModelAdapter.'
+    )
+    deep_search_default_effort: Effort = "low"
+    deep_search_max_effort: Effort = "medium"
+    deep_search_timeout_s: float = Field(default=90.0, gt=0)
+    max_concurrent_deep_search: int = Field(default=4, ge=1)
+    rewrite_prompt_file: str | None = None
+    cache_dir: str | None = None
+
     @model_validator(mode="after")
     def _check(self) -> ServerConfig:
         if not self.search_modes:
@@ -92,6 +116,14 @@ class ServerConfig(BaseModel):
             raise ValueError("search_modes must not repeat a mode")
         if self.elasticsearch is not None and self.retriever_factory is not None:
             raise ValueError("set either elasticsearch or retriever_factory, not both")
+        if self.llm_provider is not None and self.adapter_factory is not None:
+            raise ValueError("set either llm_provider or adapter_factory, not both")
+        if self.llm_provider is not None and not self.llm_model:
+            raise ValueError(f"llm_provider {self.llm_provider!r} needs llm_model")
+        if EFFORT_LEVELS.index(self.deep_search_default_effort) > EFFORT_LEVELS.index(
+            self.deep_search_max_effort
+        ):
+            raise ValueError("deep_search_default_effort must not exceed deep_search_max_effort")
         return self
 
     @property
@@ -106,7 +138,11 @@ class ServerConfig(BaseModel):
         ``FILTERABLE_FIELDS=""`` allows no filter key. ``BASE_FILTERS`` is a
         JSON object. Without
         ``SEARCH_MODES``, an Elasticsearch retriever with no
-        ``EMBEDDING_MODEL`` publishes only the ``lexical`` mode.
+        ``EMBEDDING_MODEL`` publishes only the ``lexical`` mode. ``LLM_MODEL``
+        without ``LLM_PROVIDER`` or ``ADAPTER_FACTORY`` selects the
+        ``openai_compat`` provider. The unprefixed ``LLM_BASE_URL`` and
+        ``OPENAI_BASE_URL`` are ignored, so an ambient value cannot redirect
+        the server's LLM key.
 
         Raises:
             ConfigError: a variable has an invalid value.
@@ -142,7 +178,24 @@ class ServerConfig(BaseModel):
             max_document_chars="MAX_DOCUMENT_CHARS",
             max_response_chars="MAX_RESPONSE_CHARS",
             max_pages="MAX_PAGES",
+            llm_provider="LLM_PROVIDER",
+            llm_model="LLM_MODEL",
+            llm_base_url="LLM_BASE_URL",
+            llm_call_timeout_s="LLM_CALL_TIMEOUT_S",
+            adapter_factory="ADAPTER_FACTORY",
+            deep_search_default_effort="DEEP_SEARCH_DEFAULT_EFFORT",
+            deep_search_max_effort="DEEP_SEARCH_MAX_EFFORT",
+            deep_search_timeout_s="DEEP_SEARCH_TIMEOUT_S",
+            max_concurrent_deep_search="MAX_CONCURRENT_DEEP_SEARCH",
+            rewrite_prompt_file="REWRITE_PROMPT_FILE",
+            cache_dir="CACHE_DIR",
         )
+        if (
+            "llm_model" in values
+            and "llm_provider" not in values
+            and "adapter_factory" not in values
+        ):
+            values["llm_provider"] = "openai_compat"
         for key, var in (
             ("allowed_hosts", "ALLOWED_HOSTS"),
             ("allowed_origins", "ALLOWED_ORIGINS"),
@@ -175,12 +228,22 @@ class Secrets:
 
     bearer_token: str | None = field(default=None, repr=False)
     es_api_key: str | None = field(default=None, repr=False)
+    llm_api_key: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Secrets:
-        """Read ``PYRLM_MCP_BEARER_TOKEN`` and ``PYRLM_MCP_ES_API_KEY``."""
+        """Read ``PYRLM_MCP_BEARER_TOKEN``, ``PYRLM_MCP_ES_API_KEY`` and ``PYRLM_MCP_LLM_API_KEY``.
+
+        The unprefixed ``LLM_API_KEY`` and ``OPENAI_API_KEY`` are ignored: an
+        ambient OpenAI key would otherwise go to whatever host
+        ``PYRLM_MCP_LLM_BASE_URL`` names.
+        """
         env = _Env(os.environ if environ is None else environ)
-        return cls(bearer_token=env.text("BEARER_TOKEN"), es_api_key=env.text("ES_API_KEY"))
+        return cls(
+            bearer_token=env.text("BEARER_TOKEN"),
+            es_api_key=env.text("ES_API_KEY"),
+            llm_api_key=env.text("LLM_API_KEY"),
+        )
 
 
 def load_object(dotted_path: str) -> Any:
@@ -241,6 +304,38 @@ def build_retriever(
         embedding_provider=es.embedding_provider,
         embedding_model=es.embedding_model,
         embedding_base_url=es.embedding_base_url,
+    )
+
+
+def build_adapter(config: ServerConfig, secrets: Secrets | None = None) -> ModelAdapter | None:
+    """Build the LLM adapter that ``config`` describes, or return ``None``.
+
+    ``openai_compat`` is a :class:`~pyrlm_runtime.adapters.GenericChatAdapter`
+    that makes one attempt per call (no retries), each bounded by
+    ``llm_call_timeout_s``. ``adapter_factory`` is called with no arguments and
+    owns its own retries and timeouts.
+
+    Raises:
+        ConfigError: the factory cannot be loaded or returns an object without a
+            ``complete`` method.
+    """
+    if config.adapter_factory is not None:
+        factory: Callable[[], Any] = load_object(config.adapter_factory)
+        adapter = factory()
+        if not callable(getattr(adapter, "complete", None)):
+            raise ConfigError(
+                f"{config.adapter_factory} returned {type(adapter).__name__}, "
+                "which has no complete() method"
+            )
+        return adapter
+    if config.llm_provider is None:
+        return None
+    return GenericChatAdapter(
+        base_url=config.llm_base_url,
+        model=config.llm_model,
+        api_key=secrets.llm_api_key if secrets else None,
+        timeout=config.llm_call_timeout_s,
+        max_retries=0,
     )
 
 

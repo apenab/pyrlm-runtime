@@ -940,7 +940,7 @@ The retrieval layer is **backend-agnostic**: any object implementing the `Retrie
 `pyrlm_runtime.mcp_server` publishes your retriever as tools of an
 [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop,
 Cursor, kagent or any other MCP client can search and read your index without
-writing Python. The tools are read-only and call no LLM:
+writing Python. These tools are read-only and call no LLM:
 
 - `search(query, mode=None, top_k=10, filters=None, include_content=False)`
   returns ranked hits with a short preview. `mode` is `hybrid`, `lexical` or
@@ -948,6 +948,17 @@ writing Python. The tools are read-only and call no LLM:
 - `get_document(doc_id, offset=0, max_chars=None)` reads one hit in slices.
 - `get_pages(logical_doc_id, pages, radius=0)` reads pages of one document. It
   is published only when the retriever has a `get_pages` method.
+
+With an LLM configured (`PYRLM_MCP_LLM_MODEL`, or
+`PYRLM_MCP_ADAPTER_FACTORY=pkg.module:callable`), the server also publishes
+`deep_search(query, top_k=10, effort=None, mode=None, filters=None,
+include_content=False)`. It rewrites the query with the LLM, searches the
+original and each rewrite, merges the hits and reranks them with
+`ListwiseReranker`. `effort` (`low`, `medium`, `high`) sets how many rewrites
+and rerank calls the server pays for; the default is `low` (rerank only) and
+the server caps it at `PYRLM_MCP_DEEP_SEARCH_MAX_EFFORT`. Each result carries
+`diagnostics` with the rewrites, the LLM calls made and whether a step
+degraded.
 
 ```bash
 pip install "pyrlm-runtime[mcp,elasticsearch]"
@@ -963,7 +974,7 @@ token and a Host allowlist. A custom retriever plugs in with
 from pyrlm_runtime.mcp_server import ServerConfig, build_server, run_server
 
 config = ServerConfig()
-run_server(build_server(retriever=my_retriever, config=config), config)
+run_server(build_server(retriever=my_retriever, config=config, adapter=my_adapter), config)
 ```
 
 Configuration, tool arguments, limits and security notes:

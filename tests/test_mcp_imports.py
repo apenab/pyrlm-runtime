@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def _run(code: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
@@ -34,9 +36,10 @@ def test_missing_mcp_extra_gives_the_install_command():
     assert 'pip install "pyrlm-runtime[mcp]"' in result.stdout
 
 
-def test_service_module_does_not_import_mcp():
+@pytest.mark.parametrize("module", ["service.py", "deep_search.py"])
+def test_service_modules_do_not_import_mcp(module):
     package = Path(importlib.util.find_spec("pyrlm_runtime").origin).parent
-    tree = ast.parse((package / "mcp_server" / "service.py").read_text())
+    tree = ast.parse((package / "mcp_server" / module).read_text())
     imported = {
         alias.name
         for node in ast.walk(tree)

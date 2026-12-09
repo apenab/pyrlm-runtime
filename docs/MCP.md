@@ -5,9 +5,11 @@
 Claude Desktop, Cursor, kagent, your own agent) can then search and read your
 index without writing Python.
 
-This release publishes the read-only retrieval tools `search`, `get_document`
-and `get_pages`. None of them calls an LLM. The design and the planned tools
-(`deep_search`, `rlm_run`) are in [RFC-0001](MCP-SERVER-RFC.md).
+The server publishes the retrieval tools `search`, `get_document` and
+`get_pages`, which call no LLM. When you also configure an LLM, it publishes
+`deep_search`, which rewrites the query and reranks the results with that LLM.
+The design and the planned `rlm_run` tools are in
+[RFC-0001](MCP-SERVER-RFC.md).
 
 ## Install
 
@@ -116,13 +118,41 @@ set to an empty value is an empty list, which differs from leaving it unset.
 | `FILTERABLE_FIELDS` | unset: any key | The only keys `filters` accepts. Set but empty: no key |
 | `BASE_FILTERS` | none | JSON object merged into every search. The server's value wins on a shared key |
 
+### LLM and `deep_search`
+
+Without an LLM, `deep_search` is not published and nothing else changes.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_PROVIDER` | `openai_compat` when `LLM_MODEL` is set | `openai_compat`: any OpenAI-compatible chat completions endpoint |
+| `LLM_MODEL` | none | Model id. Required with `LLM_PROVIDER` |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | Endpoint base URL |
+| `LLM_API_KEY` | none | API key, sent only to `LLM_BASE_URL`. Secret |
+| `LLM_CALL_TIMEOUT_S` | `60` | Time limit of one LLM call. `openai_compat` makes one attempt per call, with no retries |
+| `ADAPTER_FACTORY` | none | `pkg.module:callable` that returns a `ModelAdapter`, for any other provider (Azure OpenAI included). Called once, with no arguments. Exclusive with `LLM_PROVIDER`. The adapter owns its retries and timeouts |
+| `DEEP_SEARCH_DEFAULT_EFFORT` | `low` | Effort when the client names none |
+| `DEEP_SEARCH_MAX_EFFORT` | `medium` | Highest effort a client gets. A higher request runs at this level |
+| `DEEP_SEARCH_TIMEOUT_S` | `90` | After this time the pipeline starts no new LLM call and returns what it has (see [`deep_search`](#deep_search)) |
+| `MAX_CONCURRENT_DEEP_SEARCH` | `4` | `deep_search` calls that run at once in this process. One more is refused with "server busy", not queued |
+| `REWRITE_PROMPT_FILE` | built-in prompt | File with the rewrite system prompt. `{n}` in it becomes the number of rewrites. Read once, at start-up |
+| `CACHE_DIR` | unset: no cache | Directory for a file cache of rewrite and rerank answers. A repeated query with the same pool costs no LLM call |
+
 The server reads no other secret. The built-in retriever and the embedding
 provider still read the credentials they already read, such as
 `OPENAI_API_KEY` and Google application default credentials.
 
-The command line builds the retriever at start-up. A missing `elasticsearch`
-package, a factory that does not load, or an invalid variable stops the
-process with exit code 2 and a message on stderr.
+The LLM settings are read only with the `PYRLM_MCP_` prefix. The server ignores
+the unprefixed `LLM_API_KEY`, `OPENAI_API_KEY`, `LLM_BASE_URL` and
+`OPENAI_BASE_URL` that `OpenAICompatAdapter` reads, so a key already in the
+environment for another tool is never sent to the host `LLM_BASE_URL` names.
+
+The command line builds the retriever and the LLM adapter at start-up. A
+missing `elasticsearch` package, a factory that does not load, an unreadable
+`REWRITE_PROMPT_FILE` or an invalid variable stops the process with exit code 2
+and a message on stderr.
+
+The `vertex_ai` adapter is not offered as a provider: its timeout relies on a
+signal, which does not fire in the worker threads that run `deep_search`.
 
 ## Programmatic use
 
@@ -130,11 +160,15 @@ process with exit code 2 and a message on stderr.
 from pyrlm_runtime.mcp_server import ServerConfig, build_asgi_app, build_server, run_server
 
 config = ServerConfig(search_modes=("hybrid", "lexical"), metadata_denylist=("ssn",))
-server = build_server(retriever=my_retriever, config=config)
+server = build_server(retriever=my_retriever, config=config, adapter=my_adapter)
 
 run_server(server, config)                                   # stdio or HTTP, per config
 app = build_asgi_app(server, config, bearer_token="change-me")  # ASGI app for your own server
 ```
+
+`adapter` is any `ModelAdapter` and is optional: without it, `deep_search` is
+not published. `build_adapter(config, secrets)` builds the one the environment
+describes, or returns `None`.
 
 `ServerConfig` holds no secret and serialises to JSON with
 `config.model_dump_json()`. `ServerConfig.from_env()` and `Secrets.from_env()`
@@ -170,12 +204,14 @@ app = Starlette(routes=[Mount("/rag", app=mcp_app)], lifespan=lifespan)
 
 The server publishes a tool only when it can serve it. `search` and
 `get_document` need a retriever. `get_pages` also needs the retriever to have a
-`get_pages` method, which `ElasticsearchRetriever` has. With no retriever the
-server refuses to start. The server's `instructions` mention only the published
-tools.
+`get_pages` method, which `ElasticsearchRetriever` has. `deep_search` needs a
+retriever and an LLM. With no retriever the server refuses to start. The
+server's `instructions` mention only the published tools.
 
-Every tool is annotated read-only and idempotent, and returns structured
-content that matches its published output schema. Numeric arguments above a
+Every tool is annotated read-only. `search`, `get_document` and `get_pages` are
+also annotated idempotent; `deep_search` is not, because every call spends LLM
+tokens and a client should not retry it on its own. Every tool returns
+structured content that matches its published output schema. Numeric arguments above a
 limit are clamped, and the response reports the value used. A failure is a tool
 error (`isError: true`), never an empty success.
 
@@ -224,6 +260,72 @@ Returns `pages` (each with `doc_id`, `page_num`, `content`,
 `truncated`. When no page matches, the tool error reminds the client to pass the
 `logical_doc_id`.
 
+### `deep_search`
+
+Higher-recall search for queries that `search` answers with the right words
+but the wrong meaning. It asks the LLM for rewrites of the query, searches the
+original query and each rewrite in parallel, merges the hits without
+duplicates, and reranks the merged pool against the original query with
+`ListwiseReranker`. The original query is searched first, so cutting the pool
+never drops its hits.
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `query` | required | Search text. Must not be blank |
+| `top_k` | `10` | Hits to return, clamped to `[1, MAX_TOP_K]` |
+| `effort` | `DEEP_SEARCH_DEFAULT_EFFORT` | `low`, `medium` or `high`, capped at `DEEP_SEARCH_MAX_EFFORT` |
+| `mode` | first of `SEARCH_MODES` | As for `search` |
+| `filters` | none | As for `search`. `BASE_FILTERS` applies to every search of the fan-out |
+| `include_content` | `false` | As for `search` |
+
+Effort sets the work the server pays for:
+
+| `effort` | Rewrites | Hits per search | Pool cut to | LLM calls |
+|---|---|---|---|---|
+| `low` | 0 | 50 | 50 | up to 4 (rerank only) |
+| `medium` | 5 | 25 | 150 | up to 1 + 14 |
+| `high` | 10 | 50 | 400 | up to 1 + 39 |
+
+The rerank makes one LLM call per window of 20 candidates, with a stride of
+10, so a smaller pool costs fewer calls. The hits per search are set by this
+table, not clamped by `MAX_TOP_K`.
+
+The result has the fields of `search`, plus `diagnostics`:
+
+| Field | Meaning |
+|---|---|
+| `rewrites` | Rewrites searched after the original query |
+| `pool_size` | Distinct candidates the reranker saw |
+| `llm_calls` | LLM calls made. Cache hits do not count |
+| `elapsed_s` | Time the pipeline took |
+| `effort_applied` | Effort after the default and the maximum were applied |
+| `degraded` | `null`, `rewrite_failed` or `rerank_failed` |
+
+`deep_search` degrades instead of failing once it has spent LLM calls:
+
+- `rewrite_failed`: the LLM failed or returned no usable rewrite. The call
+  continues with the original query alone, searched as at `low`.
+- `rerank_failed`: a rerank call failed, or `DEEP_SEARCH_TIMEOUT_S` passed. The
+  results are the merged pool in retrieval order: the original query's hits
+  first, then each rewrite's new hits.
+
+**Time and concurrency.** After `DEEP_SEARCH_TIMEOUT_S` the pipeline starts no
+new LLM call, so it returns at most one LLM call later, which
+`LLM_CALL_TIMEOUT_S` bounds. A call still running after
+`DEEP_SEARCH_TIMEOUT_S + LLM_CALL_TIMEOUT_S` gets a tool error; that takes a
+slow retriever or an `ADAPTER_FACTORY` adapter that ignores its own timeout.
+
+That sum is the longest a caller waits for one `deep_search` call: 150 s with
+the defaults (90 s + 60 s). This holds for every caller, including an agent
+that calls `deep_search` from inside its own tool loop or from a nested
+call. A caller whose own timeout is shorter, such as a client with a 30 s
+limit per tool call, gives up first. Set its timeout above the sum, or lower
+`DEEP_SEARCH_TIMEOUT_S` and `LLM_CALL_TIMEOUT_S` below it. When
+`MAX_CONCURRENT_DEEP_SEARCH` calls are running, another one gets a "server
+busy" tool error at once. When a call is cancelled, for example by the
+client, the pipeline stops before its next LLM call; its slot comes back when
+the LLM call in progress ends.
+
 ### Retriever contract
 
 A custom retriever implements `RetrieverProtocol`. Search hits are dicts with
@@ -270,7 +372,18 @@ Elasticsearch API key with document-level security, or one index per tenant.
 
 **Error messages.** A backend failure reaches the client as the exception type
 only, such as `the retrieval backend failed (ConnectionError)`. The full error,
-which can name hosts or indexes, goes to the server log on stderr.
+which can name hosts or indexes, goes to the server log on stderr. A failed
+LLM call in `deep_search` reaches the client only as the `degraded` field; its
+error goes to the server log.
+
+**LLM cost.** Every `deep_search` call spends the server's LLM tokens. The
+server caps it with `DEEP_SEARCH_MAX_EFFORT`, `MAX_CONCURRENT_DEEP_SEARCH` and
+`DEEP_SEARCH_TIMEOUT_S`. These limits are per process and per call; they are
+not a quota per client. Per-client quotas belong in a gateway.
+
+**Secrets.** `BEARER_TOKEN`, `ES_API_KEY` and the LLM API key live in
+`Secrets`, never in `ServerConfig`, so the configuration can be logged and
+shared without them.
 
 **Untrusted text.** Previews and content come from your documents. A document
 can contain text written to steer the client's model. The server cannot remove
@@ -278,8 +391,9 @@ it. The server instructions tell clients to treat returned text as data, and
 the integrator must account for this risk, for example when the client agent
 also holds tools that change systems.
 
-**Configuration is trusted.** `RETRIEVER_FACTORY` imports and runs the code it
-names. Treat the server's environment like code, for example when it comes from
+**Configuration is trusted.** `RETRIEVER_FACTORY` and `ADAPTER_FACTORY` import
+and run the code they name, and `REWRITE_PROMPT_FILE` is sent to the LLM as
+the system prompt. Treat the server's environment like code, for example when it comes from
 a Kubernetes ConfigMap.
 
 **stdout belongs to the protocol.** On stdio, a stray byte on stdout corrupts
@@ -308,6 +422,13 @@ patches `requests` for the whole process.
 - The built-in Elasticsearch client is not closed on shutdown, because
   `ElasticsearchRetriever` has no public `close()`. A custom retriever with a
   `close()` method is closed when the command exits.
+- `deep_search` slots are counted per process. Several replicas behind a load
+  balancer each allow `MAX_CONCURRENT_DEEP_SEARCH` calls.
+- `CACHE_DIR` grows without limit; nothing evicts old entries.
+- The built-in rewrite prompt is generic. A prompt written for your domain
+  (`REWRITE_PROMPT_FILE`) can produce better rewrites. The default effort stays
+  `low`, the configuration already measured, until the generic prompt is
+  measured (RFC-0001 section 14).
 - Each tool result carries its data twice: as structured content and, for
   clients that do not read structured content, as JSON text. This is how the
   MCP SDK builds results.

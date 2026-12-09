@@ -30,13 +30,15 @@ src/pyrlm_runtime/
   retrieval.py    # ElasticsearchRetriever: hybrid search, page-aware ops, RRF
   adapters/       # LLM adapters (base, openai_compat, generic_chat, fake)
   mcp_server/     # Optional MCP server (extra "mcp"): retrieval as MCP tools
-    config.py     # ServerConfig (JSON, no secrets), Secrets, from_env, build_retriever
+    config.py     # ServerConfig (JSON, no secrets), Secrets, from_env, build_retriever,
+                  #   build_adapter
     schemas.py    # Tool output models: the client contract
     service.py    # RetrievalService, ScopedRetriever; never imports mcp
-    server.py     # build_server: capability matrix, tool registration
+    deep_search.py # DeepSearchService, effort table, DeadlineAdapter; never imports mcp
+    server.py     # build_server: capability matrix, tool registration, deep_search slots
     security.py   # build_asgi_app, run_server, start-up guard, bearer middleware
     stdio.py      # claim_stdio: protocol on private fds, fd 1 -> stderr
-    prompts.py    # Tool descriptions and server instructions
+    prompts.py    # Tool descriptions, server instructions, rewrite prompt
     __main__.py   # pyrlm-mcp CLI
   doctools/
     tools.py      # Six doc tools: list_pdfs, get_pdf_info, read_pdf_pages,
@@ -98,8 +100,8 @@ Both expose: `exec(code) -> ExecResult`, `get(name)`, `set(name, value)`
 extra (`pip install "pyrlm-runtime[mcp]"`). Rules:
 
 - It imports only the public API of `pyrlm_runtime`, like an external consumer.
-- `service.py` holds the logic and never imports `mcp`; `server.py` is the thin
-  MCP adapter.
+- `service.py` and `deep_search.py` hold the logic and never import `mcp`;
+  `server.py` is the thin MCP adapter.
 - Tools are published by capability through the table in `server.py`.
 - Importing `pyrlm_runtime` must not import `mcp` (`tests/test_mcp_imports.py`).
 - On stdio, stdout is the protocol channel: `claim_stdio()` (in `stdio.py`)
