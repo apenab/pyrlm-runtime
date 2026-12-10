@@ -244,8 +244,10 @@ class TestRequestValidation:
 
 class TestRunLifecycle:
     async def test_quick_run_answers_in_the_first_call(self):
-        async with _client(rlm_max_steps=5) as client:
-            result = await client.call_tool("rlm_run", {"query": "q", "max_steps": 50})
+        async with _client(rlm_max_steps=5, rlm_max_total_tokens=5_000) as client:
+            result = await client.call_tool(
+                "rlm_run", {"query": "q", "max_steps": 50, "max_total_tokens": 10**9}
+            )
 
         payload = _payload(result)
         assert result.is_error is False
@@ -258,6 +260,17 @@ class TestRunLifecycle:
         progress = payload["progress"]
         assert (progress["root_steps"], progress["max_steps"], progress["subcalls"]) == (2, 5, 0)
         assert progress["tokens_used"] == 30
+        assert progress["max_total_tokens"] == 5_000
+
+    async def test_the_final_summary_call_is_not_a_root_step(self, scenario, monkeypatch):
+        scenario("script")
+        monkeypatch.setenv(REPLIES, json.dumps([_cell("x = 1")] * 2 + ["summed up"]))
+        async with _client() as client:
+            result = await client.call_tool("rlm_run", {"query": "q", "max_steps": 2})
+
+        payload = _payload(result)
+        assert payload["answer"] == "summed up"
+        assert payload["progress"]["root_steps"] == 2
 
     async def test_slow_run_hands_out_a_run_id_and_the_long_poll_returns_at_completion(
         self, scenario
