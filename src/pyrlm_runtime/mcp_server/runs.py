@@ -1,0 +1,369 @@
+"""Registry of ``rlm_run`` agents, each running in its own worker subprocess.
+
+This module does not import ``mcp``. A run lives in a process started from
+:mod:`pyrlm_runtime.mcp_server._run_worker`, so a timeout or a cancel kills it
+at once and a stuck agent cannot hold the server. One reader thread per run
+follows the worker's JSONL output and is the only writer of the run's final
+state; the reaper thread, :meth:`RunRegistry.cancel` and
+:meth:`RunRegistry.shutdown` only record why they killed the process.
+"""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import json
+import logging
+import math
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, get_args
+
+import anyio
+import anyio.from_thread
+import anyio.lowlevel
+
+from pyrlm_runtime import FinishReason
+
+from . import prompts
+from .config import ServerConfig
+from .schemas import RLMRunResponse, RunProgress, RunStatus, TraceStepSummary
+from .service import NotFound, ServerBusy
+
+logger = logging.getLogger("pyrlm_runtime.mcp_server")
+
+FAILURE_STATUSES: frozenset[RunStatus] = frozenset(
+    {"timeout", "cancelled", "loop_collapsed", "failed"}
+)
+"""Final statuses that a tool returns with ``is_error=True``."""
+
+MAX_TRACE_STEPS = 50
+"""Most recent step summaries kept per run."""
+
+MAX_DOCUMENTS_READ = 50
+"""Distinct document ids kept per run, in first-read order."""
+
+WORKER_ARGV = (sys.executable, "-m", "pyrlm_runtime.mcp_server._run_worker")
+
+_FINISH_REASONS = frozenset(get_args(FinishReason))
+_NOT_FOUND = "run not found or expired"
+
+
+@dataclass(eq=False)
+class _Run:
+    """State of one run. Guarded by the registry lock."""
+
+    proc: subprocess.Popen[bytes]
+    cache_dir: str
+    max_steps: int
+    started_at: float
+    last_seen: float
+    status: RunStatus = "running"
+    kill: tuple[RunStatus, str] | None = None
+    answer: str | None = None
+    error: str | None = None
+    root_steps: int = 0
+    subcalls: int = 0
+    tokens_used: int = 0
+    documents_read: dict[str, None] = field(default_factory=dict)
+    trace: deque[TraceStepSummary] = field(default_factory=lambda: deque(maxlen=MAX_TRACE_STEPS))
+    finished_at: float | None = None
+    pollers: int = 0
+    waiters: list[tuple[anyio.Event, anyio.lowlevel.EventLoopToken]] = field(default_factory=list)
+
+
+class RunRegistry:
+    """Start, follow, wait for, cancel and forget ``rlm_run`` agents.
+
+    Each run holds one of ``max_concurrent_runs`` slots from start until its
+    process has exited. A running run is killed with status ``timeout`` after
+    ``rlm_timeout_s``, and with status ``cancelled`` when nobody has polled it
+    for ``run_lease_s`` (a client waiting in :meth:`wait` counts as polling).
+    A finished run stays readable for ``run_ttl_s``.
+
+    A run id is the only credential that reads or cancels a run: it is
+    unguessable and never logged, and an unknown id and an expired one raise
+    the same :class:`NotFound`.
+    """
+
+    def __init__(self, config: ServerConfig, *, worker_argv: Sequence[str] | None = None) -> None:
+        self._config = config
+        self._argv = list(worker_argv or WORKER_ARGV)
+        self._cond = threading.Condition()
+        self._runs: dict[str, _Run] = {}
+        self._live = 0
+        self._closed = False
+        self._reaper: threading.Thread | None = None
+        atexit.register(self.shutdown)
+
+    def start(
+        self,
+        *,
+        query: str,
+        context: str | None,
+        max_steps: int,
+        max_total_tokens: int,
+    ) -> str:
+        """Start a worker for ``query`` and return the new run's id.
+
+        Raises:
+            ServerBusy: every slot is taken, or the registry is shut down.
+        """
+        with self._cond:
+            if self._closed:
+                raise ServerBusy("server busy: the server is shutting down")
+            if self._live >= self._config.max_concurrent_runs:
+                raise ServerBusy(
+                    f"server busy: {self._live} rlm_run calls are running; "
+                    "retry when one has finished"
+                )
+            self._live += 1
+            if self._reaper is None:
+                self._reaper = threading.Thread(
+                    target=self._reap, name="rlm-run-reaper", daemon=True
+                )
+                self._reaper.start()
+        cache_dir = None
+        try:
+            cache_dir = tempfile.mkdtemp(prefix="pyrlm-run-")
+            proc = subprocess.Popen(
+                self._argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except BaseException:
+            with self._cond:
+                self._live -= 1
+            if cache_dir is not None:
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            raise
+        request = {
+            "config": self._config.model_dump(mode="json"),
+            "query": query,
+            "context": context,
+            "max_steps": max_steps,
+            "max_total_tokens": max_total_tokens,
+            "cache_dir": cache_dir,
+            "sys_path": list(sys.path),
+        }
+        now = time.monotonic()
+        run = _Run(
+            proc=proc, cache_dir=cache_dir, max_steps=max_steps, started_at=now, last_seen=now
+        )
+        run_id = secrets.token_urlsafe(32)
+        with self._cond:
+            self._runs[run_id] = run
+            self._cond.notify()
+        threading.Thread(
+            target=self._follow,
+            args=(run, json.dumps(request).encode() + b"\n"),
+            name="rlm-run-reader",
+            daemon=True,
+        ).start()
+        return run_id
+
+    def snapshot(self, run_id: str, *, include_trace: bool = False) -> RLMRunResponse:
+        """The run's current state. Renews its lease.
+
+        Raises:
+            NotFound: the id is unknown or the run has expired.
+        """
+        with self._cond:
+            run = self._find(run_id)
+            now = time.monotonic()
+            run.last_seen = now
+            running = run.status == "running"
+            return RLMRunResponse(
+                run_id=run_id,
+                status=run.status,
+                answer=run.answer,
+                progress=RunProgress(
+                    root_steps=run.root_steps,
+                    max_steps=run.max_steps,
+                    subcalls=run.subcalls,
+                    tokens_used=run.tokens_used,
+                    elapsed_s=round((run.finished_at or now) - run.started_at, 3),
+                ),
+                documents_read=list(run.documents_read),
+                trace=list(run.trace) if include_trace else None,
+                next_action=prompts.run_next_action(run_id) if running else None,
+                error=run.error,
+            )
+
+    async def wait(self, run_id: str, timeout: float) -> None:
+        """Return when the run has finished or after ``timeout`` seconds.
+
+        The lease cannot expire while a caller waits here.
+
+        Raises:
+            NotFound: the id is unknown or the run has expired.
+        """
+        with self._cond:
+            run = self._find(run_id)
+            if run.status != "running":
+                return
+            waiter = (anyio.Event(), anyio.lowlevel.current_token())
+            run.waiters.append(waiter)
+            run.pollers += 1
+        try:
+            with anyio.move_on_after(timeout):
+                await waiter[0].wait()
+        finally:
+            with self._cond:
+                run.pollers -= 1
+                run.last_seen = time.monotonic()
+                if waiter in run.waiters:
+                    run.waiters.remove(waiter)
+                self._cond.notify()
+
+    def cancel(self, run_id: str, *, reason: str = "cancelled by the client") -> None:
+        """Kill a running run; its status becomes ``cancelled``. No-op once it has finished.
+
+        Raises:
+            NotFound: the id is unknown or the run has expired.
+        """
+        with self._cond:
+            self._kill(self._find(run_id), "cancelled", reason)
+
+    def shutdown(self) -> None:
+        """Kill every running worker and remove its cache directory. Idempotent."""
+        with self._cond:
+            self._closed = True
+            running = [run for run in self._runs.values() if run.status == "running"]
+            for run in running:
+                self._kill(run, "cancelled", "the server shut down")
+            self._cond.notify_all()
+        for run in running:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                run.proc.wait(timeout=5)
+            shutil.rmtree(run.cache_dir, ignore_errors=True)
+
+    def _find(self, run_id: str) -> _Run:
+        run = self._runs.get(run_id)
+        if run is None:
+            raise NotFound(_NOT_FOUND)
+        return run
+
+    def _kill(self, run: _Run, status: RunStatus, message: str) -> None:
+        # Lock held. The reader thread turns the kill into the final status.
+        if run.status != "running" or run.kill is not None:
+            return
+        run.kill = (status, message)
+        run.proc.kill()
+
+    def _follow(self, run: _Run, request: bytes) -> None:
+        proc = run.proc
+        assert proc.stdin is not None and proc.stdout is not None
+        result: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            with contextlib.suppress(OSError):
+                proc.stdin.write(request)
+                proc.stdin.flush()
+            for line in proc.stdout:
+                try:
+                    event = json.loads(line)
+                    kind = event["event"]
+                    if kind == "result":
+                        result = event
+                    elif kind == "error":
+                        error = str(event["message"])
+                    else:
+                        with self._cond:
+                            _apply(run, kind, event)
+                except Exception:
+                    logger.warning("rlm_run worker wrote an unreadable line", exc_info=True)
+        finally:
+            proc.wait()
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            proc.stdout.close()
+            shutil.rmtree(run.cache_dir, ignore_errors=True)
+            self._finish(run, result, error)
+
+    def _finish(self, run: _Run, result: dict[str, Any] | None, error: str | None) -> None:
+        with self._cond:
+            finish_reason = None if result is None else result.get("finish_reason")
+            if result is not None and finish_reason in _FINISH_REASONS:
+                run.status = finish_reason
+                run.answer = result.get("answer")
+                run.tokens_used = int(result.get("tokens_used") or run.tokens_used)
+            elif run.kill is not None:
+                run.status, run.error = run.kill
+            elif error is not None:
+                run.status, run.error = "failed", error
+            else:
+                run.status = "failed"
+                run.error = f"the run worker exited unexpectedly (exit code {run.proc.returncode})"
+            run.finished_at = time.monotonic()
+            self._live -= 1
+            waiters, run.waiters = run.waiters, []
+            self._cond.notify()
+        logger.info(
+            "rlm_run status=%s root_steps=%d tokens=%d elapsed_s=%.1f",
+            run.status,
+            run.root_steps,
+            run.tokens_used,
+            run.finished_at - run.started_at,
+        )
+        for event, token in waiters:
+            # The waiter's event loop may be gone; then nobody is waiting.
+            with contextlib.suppress(RuntimeError):
+                anyio.from_thread.run_sync(event.set, token=token)
+
+    def _reap(self) -> None:
+        with self._cond:
+            while not self._closed:
+                now = time.monotonic()
+                wake = math.inf
+                for run_id, run in list(self._runs.items()):
+                    wake = min(wake, self._enforce(run_id, run, now))
+                self._cond.wait(None if wake == math.inf else wake - now)
+
+    def _enforce(self, run_id: str, run: _Run, now: float) -> float:
+        """Apply the deadline ``run`` has passed and return its next one. Lock held."""
+        config = self._config
+        if run.finished_at is not None:
+            forget_at = run.finished_at + config.run_ttl_s
+            if now < forget_at:
+                return forget_at
+            del self._runs[run_id]
+            return math.inf
+        if run.kill is not None:
+            return math.inf
+        timeout_at = run.started_at + config.rlm_timeout_s
+        if now >= timeout_at:
+            self._kill(run, "timeout", f"the run exceeded {config.rlm_timeout_s:g} s")
+            return math.inf
+        if run.pollers:
+            return timeout_at
+        lease_at = run.last_seen + config.run_lease_s
+        if now >= lease_at:
+            self._kill(
+                run,
+                "cancelled",
+                f"lease expired: nobody polled the run for {config.run_lease_s:g} s",
+            )
+            return math.inf
+        return min(timeout_at, lease_at)
+
+
+def _apply(run: _Run, kind: str, event: dict[str, Any]) -> None:
+    if kind == "step":
+        run.trace.append(TraceStepSummary.model_validate(event["step"]))
+        progress = event["progress"]
+        run.root_steps = int(progress["root_steps"])
+        run.subcalls = int(progress["subcalls"])
+        run.tokens_used = int(progress["tokens_used"])
+    elif kind == "document" and len(run.documents_read) < MAX_DOCUMENTS_READ:
+        run.documents_read.setdefault(str(event["doc_id"]), None)

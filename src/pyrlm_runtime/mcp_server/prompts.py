@@ -64,6 +64,37 @@ DEEP_SEARCH_INSTRUCTION = (
     "slower and costs LLM calls. Do not retry it automatically."
 )
 
+RLM_RUN_DESCRIPTION = (
+    "Delegate a question to a Recursive Language Model agent that searches, reads and "
+    "reasons over the corpus by writing and running code in a sandbox, then returns a final "
+    "answer. Use it for questions that need reading many documents, aggregating, comparing "
+    "or multi-hop reasoning, not for simple lookups. Expensive. If the answer is not ready "
+    'within ~20 s the call returns `status: "running"` and a `run_id`: keep calling '
+    "`rlm_run_status(run_id)` until the status is final. Do not call `rlm_run` again for "
+    "the same question."
+)
+RLM_RUN_STATUS_DESCRIPTION = (
+    "Read the state of an `rlm_run` by its `run_id`. Waits up to `wait_s` seconds for the "
+    'run to finish before answering. While `status` is "running", call it again; a run '
+    "that nobody polls for a while is cancelled. `include_trace=true` adds the last steps "
+    "of the agent."
+)
+RLM_RUN_CANCEL_DESCRIPTION = (
+    "Stop an `rlm_run` by its `run_id` and return its final state. Cancelling a run that "
+    "has already finished changes nothing."
+)
+RLM_RUN_INSTRUCTION = (
+    "Use `rlm_run` only for questions that need reading and combining many documents: it is "
+    'slow and expensive. While its status is "running", poll `rlm_run_status` with the '
+    "`run_id`; never start the same question twice."
+)
+
+
+def run_next_action(run_id: str) -> str:
+    """What a client must call next while the run ``run_id`` is running."""
+    return f'call rlm_run_status(run_id="{run_id}") until status is not "running"'
+
+
 REWRITE_PROMPT = """\
 You rewrite search queries to improve recall over a document collection.
 
