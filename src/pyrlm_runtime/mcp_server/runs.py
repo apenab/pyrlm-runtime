@@ -37,7 +37,7 @@ import anyio.lowlevel
 from pyrlm_runtime import FinishReason
 
 from . import prompts
-from .config import ServerConfig
+from .config import ENV_PREFIX, ServerConfig
 from .schemas import RLMRunResponse, RunProgress, RunStatus, TraceStepSummary
 from .service import NotFound, ServerBusy
 
@@ -53,6 +53,8 @@ MAX_TRACE_STEPS = 50
 
 MAX_DOCUMENTS_READ = 50
 """Distinct document ids kept per run, in first-read order."""
+
+_BEARER_TOKEN = ENV_PREFIX + "BEARER_TOKEN"
 
 _POLL_S = 0.2
 """How often the reader checks whether a silent worker has exited."""
@@ -150,6 +152,7 @@ class RunRegistry:
                 stdout=subprocess.PIPE,
                 start_new_session=True,
                 close_fds=True,
+                env=_worker_env(),
             )
         except BaseException:
             with self._cond:
@@ -369,6 +372,11 @@ class RunRegistry:
             )
             return math.inf
         return min(timeout_at, lease_at)
+
+
+def _worker_env() -> dict[str, str]:
+    """The server's environment without the bearer token, which the worker never needs."""
+    return {name: value for name, value in os.environ.items() if name != _BEARER_TOKEN}
 
 
 def _final_state(
