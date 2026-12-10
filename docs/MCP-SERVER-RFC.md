@@ -731,6 +731,13 @@ metodología de CLAUDE.md.
     la tasa de finalización de Monty no cae más de 10 puntos respecto a `python`.
   - Si no pasa, L3 **no se publica** — no se relaja D-9. El resultado, sea cual sea, se
     registra junto al resto de experimentos.
+  - **Resultado (2026-12-10): L3 pasa G2.** Modelo `claude-opus-5-5` por la API de Claude,
+    54 queries pre-registradas, caché OFF, commit `9461879`. Las dos ramas completaron
+    54 de 54. Monty tuvo 0 de 189 celdas con error de sandbox (límite 10 %) y la caída de
+    finalización fue de 0 puntos (límite 10). Monty usó 11 celdas más y un 17,9 % más de
+    tokens. El pre-registro, su enmienda, los 108 registros y los límites de la medición
+    están en `examples/g2/` (`PREREGISTRATION.md`, sección *Result*). PR-C queda
+    desbloqueado.
 
 ## 11. Dependencias y empaquetado
 

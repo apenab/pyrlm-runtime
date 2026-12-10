@@ -183,8 +183,8 @@ your own on both arms; it prints tokens and seconds per arm and never a verdict
 uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
   --provider anthropic --model claude-opus-5-5 --smoke-query "<your question>"
 ```
- The
-script prints one line per run, both arms' metrics, the result of (a) and (b) and
+
+The script prints one line per run, both arms' metrics, the result of (a) and (b) and
 the verdict. Check the harness without a model:
 
 ```bash
@@ -193,5 +193,32 @@ uv run python examples/bench_rlm_repl_backends.py g2 --fake --fake-sandbox-every
 
 ## Result
 
-Pending. Record the command, model id, date, both arms' metrics and the verdict
-here and in `docs/MCP-SERVER-RFC.md` (G2).
+Run on 2026-12-10 at commit `9461879`, cache off, one model for both arms:
+
+```bash
+uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
+  --provider anthropic --model claude-opus-5-5 \
+  --out examples/g2/results-2026-12-10-claude-opus-5-5.jsonl
+```
+
+| Arm | Runs | Completed | Correct | Cells | Sandbox-error cells | Raised | Failed calls | Tokens |
+|---|---|---|---|---|---|---|---|---|
+| python | 54 | 54 (100.0 %) | 54 | 178 | 0 | 0 | 0 | 944,589 |
+| monty | 54 | 54 (100.0 %) | 54 | 189 | 0 | 0 | 0 | 1,113,259 |
+
+All eight validity statements were proven. Condition (a): 0 of 189 Monty cells had
+a sandbox error (0.0 %, limit 10 %). Condition (b): the completion drop is 0.0
+points (limit 10). **Verdict: L3 passes G2** (exit code 0).
+
+The raw records are in `results-2026-12-10-claude-opus-5-5.jsonl` (one line per
+run) and the full script output is in `results-2026-12-10-claude-opus-5-5.txt`.
+
+Limits of this result:
+
+- Both arms completed every query, so the sample does not separate the backends
+  for this model. A weaker model can give a different result.
+- The records count only the cell errors that match the registered classifier.
+  Other Monty cell errors, such as a `TypeError`, are not recorded. They can show
+  only as a lower completion rate, and completion was 100 %.
+- Monty used 11 more cells and 17.9 % more tokens than `python`.
+- This is one run of one model over a fictional corpus of 18 documents.
