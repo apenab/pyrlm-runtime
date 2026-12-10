@@ -300,6 +300,25 @@ class TestRunLifecycle:
         assert [step["kind"] for step in final["trace"]] == ["root_call", "repl_exec", "root_call"]
         assert all("cache_key" not in step for step in final["trace"])
 
+    async def test_wait_returns_when_the_run_ends_on_the_oldest_anyio_mcp_allows(self, monkeypatch):
+        # anyio 4.9's from_thread.run_sync takes no token argument.
+        run_sync = anyio.from_thread.run_sync
+        monkeypatch.setattr(
+            anyio.from_thread, "run_sync", lambda func, *args: run_sync(func, *args)
+        )
+        registry = RunRegistry(ServerConfig(**RUN_CONFIG))
+        try:
+            run_id = registry.start(query="q", context=None, max_steps=3, max_total_tokens=1000)
+            started = time.monotonic()
+            await registry.wait(run_id, DEADLINE_S)
+            waited = time.monotonic() - started
+            status = registry.snapshot(run_id).status
+        finally:
+            registry.shutdown()
+
+        assert status == "completed"
+        assert waited < DEADLINE_S / 3
+
     async def test_hard_timeout_kills_the_worker(self, scenario):
         scenario("block")
         started = time.monotonic()
