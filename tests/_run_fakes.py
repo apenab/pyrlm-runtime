@@ -10,6 +10,9 @@ behaviour with ``monkeypatch.setenv(SCENARIO, ...)``. Scenarios:
 - ``die``: the first model call ends the process with exit code 7.
 - ``noisy``: like ``answer``, printing a forged result line on stdout first.
 - ``nap``: one cell naps for a second, then the agent answers ``rested``.
+- ``child_exec`` and ``child_fork``: the first model call starts a child
+  process (``sleep 300``, or a fork that sleeps), writes its pid to the file
+  named by ``CHILD``, then blocks for a minute.
 - ``script``: the model gives the replies listed as JSON in ``REPLIES``, then
   answers ``done``; the reply ``RAISE`` makes that call fail with a message
   that holds a secret.
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from typing import Any
@@ -34,6 +38,7 @@ from pyrlm_runtime.adapters import ModelResponse, Usage
 
 SCENARIO = "PYRLM_TEST_RUN_SCENARIO"
 MARKER = "PYRLM_TEST_RUN_MARKER"
+CHILD = "PYRLM_TEST_RUN_CHILD"
 REPLIES = "PYRLM_TEST_RUN_REPLIES"
 RAISE = "<raise>"
 
@@ -72,6 +77,9 @@ class ScenarioAdapter:
             return reply
         if self.scenario == "block":
             time.sleep(60)
+        if self.scenario in ("child_exec", "child_fork"):
+            _start_child(fork=self.scenario == "child_fork")
+            time.sleep(60)
         if self.scenario == "die":
             os._exit(7)
         if self.scenario == "noisy" and first:
@@ -83,6 +91,18 @@ class ScenarioAdapter:
         if self.scenario == "nap":
             return NAP_CELL if first else "FINAL: rested"
         return READ_CELL if first else "FINAL: alpha"
+
+
+def _start_child(*, fork: bool) -> None:
+    if fork:
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(300)
+            os._exit(0)
+    else:
+        pid = subprocess.Popen(["sleep", "300"]).pid
+    with open(os.environ[CHILD], "w") as handle:
+        handle.write(str(pid))
 
 
 def _nap_extension(**_kwargs: Any) -> dict[str, Any]:

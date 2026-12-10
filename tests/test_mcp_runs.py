@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -17,7 +19,7 @@ pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
 from _mcp_fakes import PagedRetriever  # noqa: E402
-from _run_fakes import MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
+from _run_fakes import CHILD, MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
@@ -111,6 +113,18 @@ def _error_text(result) -> str:
 def _worker_pid(marker: Path) -> int | None:
     text = marker.read_text() if marker.exists() else ""
     return int(text) if text else None
+
+
+@pytest.fixture
+def child(tmp_path, monkeypatch):
+    """Path where a ``child_*`` scenario writes its child's pid; kills that child afterwards."""
+    path = tmp_path / "child.pid"
+    monkeypatch.setenv(CHILD, str(path))
+    yield path
+    pid = _worker_pid(path)
+    if pid is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _alive(pid: int) -> bool:
@@ -327,6 +341,25 @@ class TestRunLifecycle:
 
         assert "server busy" in _error_text(busy)
         assert _payload(again)["status"] == "running"
+
+    @pytest.mark.parametrize("kind", ["child_exec", "child_fork"])
+    async def test_cancel_kills_the_workers_children_and_frees_the_slot(
+        self, scenario, child, kind
+    ):
+        scenario(kind)
+        async with _client(rlm_sync_wait_s=0, max_concurrent_runs=1) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            await _until(lambda: _worker_pid(child) is not None, "the worker starts a child")
+            cancelled = await client.call_tool("rlm_run_cancel", {"run_id": run_id})
+            await _until(lambda: not _alive(_worker_pid(child)), "the child is killed")
+            scenario("answer")
+            again = _payload(await client.call_tool("rlm_run", {"query": "q"}))
+            result = await client.call_tool(
+                "rlm_run_status", {"run_id": again["run_id"], "wait_s": DEADLINE_S}
+            )
+
+        assert _payload(cancelled)["status"] == "cancelled"
+        assert _payload(result)["status"] == "completed"
 
     async def test_worker_that_dies_without_a_result_fails(self, scenario):
         scenario("die")
