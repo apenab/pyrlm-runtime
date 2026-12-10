@@ -54,7 +54,6 @@ MAX_DOCUMENTS_READ = 50
 WORKER_ARGV = (sys.executable, "-m", "pyrlm_runtime.mcp_server._run_worker")
 
 _FINISH_REASONS = frozenset(get_args(FinishReason))
-_NOT_FOUND = "run not found or expired"
 
 
 @dataclass(eq=False)
@@ -251,7 +250,7 @@ class RunRegistry:
     def _find(self, run_id: str) -> _Run:
         run = self._runs.get(run_id)
         if run is None:
-            raise NotFound(_NOT_FOUND)
+            raise NotFound("run not found or expired")
         return run
 
     def _kill(self, run: _Run, status: RunStatus, message: str) -> None:
