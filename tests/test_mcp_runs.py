@@ -594,6 +594,16 @@ class TestWorkerProtocol:
         assert (snapshot.status, snapshot.answer) == ("completed", "a")
         assert not _alive(pid)
 
+    def test_a_line_longer_than_the_limit_fails_the_run(self, stand_in):
+        registry, run_id, pid = stand_in("long_line", max_response_chars=100)
+
+        snapshot = self._settled(registry, run_id)
+
+        assert snapshot.status == "failed"
+        assert snapshot.error == "the run worker wrote a line longer than 66136 bytes"
+        assert snapshot.answer is None
+        assert not _alive(pid)
+
 
 def test_final_state_prefers_a_result_then_a_kill_then_an_error():
     from pyrlm_runtime.mcp_server.runs import _final_state
