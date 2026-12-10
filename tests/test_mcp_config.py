@@ -204,6 +204,7 @@ class TestRunConfig:
         assert config.rlm_run_enabled is False
         assert config.repl_backend == "monty"
         assert config.allow_unsafe_python_repl is False
+        assert config.max_query_chars == 10_000
 
     def test_parses_rlm_run_settings(self):
         config = ServerConfig.from_env(
@@ -221,6 +222,7 @@ class TestRunConfig:
                 P + "RUN_TTL_S": "20",
                 P + "RLM_CELL_TIMEOUT_S": "3",
                 P + "MAX_CONTEXT_CHARS": "100",
+                P + "MAX_QUERY_CHARS": "50",
                 P + "MAX_CONCURRENT_RUNS": "1",
             }
         )
@@ -238,6 +240,7 @@ class TestRunConfig:
         assert config.run_ttl_s == 20
         assert config.rlm_cell_timeout_s == 3
         assert config.max_context_chars == 100
+        assert config.max_query_chars == 50
         assert config.max_concurrent_runs == 1
 
     def test_python_backend_needs_the_unsafe_flag(self):

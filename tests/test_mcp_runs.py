@@ -230,11 +230,12 @@ class TestRequestValidation:
         "arguments, message",
         [
             ({"query": "  "}, "query must not be empty"),
-            ({"query": "q", "context": "123456"}, "the limit is 5"),
+            ({"query": "q", "context": "123456"}, "context has 6 characters; the limit is 5"),
+            ({"query": "123456"}, "query has 6 characters; the limit is 5"),
         ],
     )
     async def test_rejected_before_any_worker_starts(self, marker, arguments, message):
-        async with _client(max_context_chars=5) as client:
+        async with _client(max_context_chars=5, max_query_chars=5) as client:
             result = await client.call_tool("rlm_run", arguments)
 
         assert message in _error_text(result)
