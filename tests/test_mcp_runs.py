@@ -276,6 +276,17 @@ class TestRunLifecycle:
         assert payload["answer"] == "summed up"
         assert payload["progress"]["root_steps"] == 2
 
+    async def test_progress_counts_the_subcalls_the_policy_limits(self, scenario, monkeypatch):
+        scenario("script")
+        replies = [_cell('a = llm_query("one")\nb = llm_query("two")\nprint(a, b)'), "x", "y"]
+        monkeypatch.setenv(REPLIES, json.dumps(replies))
+        async with _client() as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        payload = _payload(result)
+        assert payload["status"] == "completed"
+        assert payload["progress"]["subcalls"] == 2
+
     async def test_slow_run_hands_out_a_run_id_and_the_long_poll_returns_at_completion(
         self, scenario
     ):
