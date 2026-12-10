@@ -1,11 +1,12 @@
 """Registry of ``rlm_run`` agents, each running in its own worker subprocess.
 
 This module does not import ``mcp``. A run lives in a process started from
-:mod:`pyrlm_runtime.mcp_server._run_worker`, so a timeout or a cancel kills it
-at once and a stuck agent cannot hold the server. One reader thread per run
-follows the worker's JSONL output and is the only writer of the run's final
-state; the reaper thread, :meth:`RunRegistry.cancel` and
-:meth:`RunRegistry.shutdown` only record why they killed the process.
+:mod:`pyrlm_runtime.mcp_server._run_worker`, in a process group of its own,
+so a timeout or a cancel kills it and every process it started at once and a
+stuck agent cannot hold the server. One reader thread per run follows the
+worker's JSONL output until the result line and is the only writer of the
+run's final state; the reaper thread, :meth:`RunRegistry.cancel` and
+:meth:`RunRegistry.shutdown` only record why they killed the group.
 """
 
 from __future__ import annotations
