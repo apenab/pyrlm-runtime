@@ -27,7 +27,7 @@ import sys
 import time
 from typing import Any
 
-from _mcp_fakes import DEFAULT_DOCS, PagedRetriever
+from _mcp_fakes import DEFAULT_DOCS, FailingRetriever, PagedRetriever
 
 from pyrlm_runtime import RLM, MontyLimits
 from pyrlm_runtime.adapters import ModelResponse, Usage
@@ -36,7 +36,6 @@ SCENARIO = "PYRLM_TEST_RUN_SCENARIO"
 MARKER = "PYRLM_TEST_RUN_MARKER"
 REPLIES = "PYRLM_TEST_RUN_REPLIES"
 RAISE = "<raise>"
-SECRET = "sk-ADAPTER-SECRET"
 
 READ_CELL = '```python\ndoc = es_get("a-p1")\nprint(doc["content"][:5])\n```'
 NAP_CELL = "```python\nnap(1.0)\nx = 1\nprint('napped')\n```"
@@ -69,7 +68,7 @@ class ScenarioAdapter:
             replies = json.loads(os.environ.get(REPLIES, "[]"))
             reply = replies[self.calls - 1] if self.calls <= len(replies) else "FINAL: done"
             if reply == RAISE:
-                raise RuntimeError(f"LLM refused: key {SECRET} at /srv/internal/llm.py")
+                raise RuntimeError("LLM refused: key sk-ADAPTER-SECRET at /srv/internal/llm.py")
             return reply
         if self.scenario == "block":
             time.sleep(60)
@@ -103,6 +102,10 @@ def make_sensitive_retriever() -> PagedRetriever:
     return PagedRetriever(
         [{**doc, "metadata": {**doc["metadata"], "ssn": "111-22-3333"}} for doc in DEFAULT_DOCS]
     )
+
+
+def make_failing_retriever() -> FailingRetriever:
+    return FailingRetriever()
 
 
 def make_rlm() -> RLM:

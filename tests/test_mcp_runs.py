@@ -17,7 +17,7 @@ pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
 from _mcp_fakes import PagedRetriever  # noqa: E402
-from _run_fakes import MARKER, REPLIES, SCENARIO  # noqa: E402
+from _run_fakes import MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
@@ -487,3 +487,34 @@ class TestAgentDataRules:
         assert "filter key 'page_num' is not allowed" in steps[0]["error"]
         assert "search mode 'lexical' is not available" in steps[1]["error"]
         assert (steps[2]["error"], steps[2]["output"]) == (None, "2\n")
+
+
+class TestAgentErrors:
+    def test_backend_and_llm_errors_reach_the_agent_without_their_details(self, run_cells):
+        steps = run_cells(
+            [
+                _cell('es_search("revenue")'),
+                _cell('es_get("a-p1")'),
+                _cell('answer = llm_query("hi")'),
+                RAISE,
+                _cell("1 / 0"),
+            ],
+            retriever_factory="_run_fakes:make_failing_retriever",
+        )
+
+        errors = [step["error"] for step in steps]
+        assert errors == [
+            "RuntimeError: the retrieval backend failed (ConnectionError); "
+            "details are in the server log",
+            "RuntimeError: the retrieval backend failed (ConnectionError); "
+            "details are in the server log",
+            "RuntimeError: the LLM call failed (RuntimeError); details are in the server log",
+            "ZeroDivisionError: division by zero",
+        ]
+
+    def test_an_unknown_id_is_still_a_key_error(self, run_cells):
+        steps = run_cells(
+            [_cell('try:\n    es_get("nope")\nexcept KeyError:\n    print("missing")')]
+        )
+
+        assert (steps[0]["error"], steps[0]["output"]) == (None, "missing\n")
