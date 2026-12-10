@@ -330,6 +330,18 @@ class TestRunLifecycle:
         assert status == "completed"
         assert waited < DEADLINE_S / 3
 
+    async def test_a_result_already_received_wins_over_a_later_cancel(self, scenario, marker):
+        scenario("answer_then_hang")
+        async with _client() as client:
+            answered = _payload(await client.call_tool("rlm_run", {"query": "q"}))
+            pid = _worker_pid(marker)
+            cancelled = await client.call_tool("rlm_run_cancel", {"run_id": answered["run_id"]})
+
+        assert (answered["status"], answered["answer"]) == ("completed", "alpha")
+        assert cancelled.is_error is False
+        assert _payload(cancelled) == answered
+        assert pid is not None and not _alive(pid)
+
     async def test_hard_timeout_kills_the_worker(self, scenario):
         scenario("block")
         started = time.monotonic()

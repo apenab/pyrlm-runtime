@@ -6,6 +6,9 @@ behaviour with ``monkeypatch.setenv(SCENARIO, ...)``. Scenarios:
 - ``answer`` (default): one Monty cell reads ``a-p1`` with ``es_get``, then the
   agent answers ``alpha``.
 - ``slow_answer``: like ``answer``, after a one-second pause.
+- ``answer_then_hang``: like ``answer``, but the last model call starts a
+  non-daemon thread that sleeps a minute, so the worker writes its result and
+  then cannot exit.
 - ``block``: the first model call blocks for a minute.
 - ``die``: the first model call ends the process with exit code 7.
 - ``noisy``: like ``answer``, printing a forged result line on stdout first.
@@ -29,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -94,6 +98,8 @@ class ScenarioAdapter:
             os.write(1, (FORGED_RESULT + "\n").encode())
         if self.scenario == "slow_answer" and first:
             time.sleep(1.0)
+        if self.scenario == "answer_then_hang" and not first:
+            threading.Thread(target=time.sleep, args=(60,)).start()
         if self.scenario == "nap":
             return NAP_CELL if first else "FINAL: rested"
         return READ_CELL if first else "FINAL: alpha"
