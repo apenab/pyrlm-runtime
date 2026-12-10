@@ -130,8 +130,13 @@ def make_sensitive_retriever() -> PagedRetriever:
     )
 
 
+class _FailingListingRetriever(FailingRetriever):
+    def list_logical_doc_ids(self, *, max_docs: int = 10000) -> list[str]:
+        raise ConnectionError("cannot reach https://es-internal.corp:9200 with key sk-SECRET")
+
+
 def make_failing_retriever() -> FailingRetriever:
-    return FailingRetriever()
+    return _FailingListingRetriever()
 
 
 def make_rlm() -> RLM:

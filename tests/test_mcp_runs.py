@@ -614,6 +614,7 @@ class TestAgentErrors:
             [
                 _cell('es_search("revenue")'),
                 _cell('es_get("a-p1")'),
+                _cell("es_list_logical_doc_ids()"),
                 _cell('answer = llm_query("hi")'),
                 RAISE,
                 _cell("1 / 0"),
@@ -623,6 +624,8 @@ class TestAgentErrors:
 
         errors = [step["error"] for step in steps]
         assert errors == [
+            "RuntimeError: the retrieval backend failed (ConnectionError); "
+            "details are in the server log",
             "RuntimeError: the retrieval backend failed (ConnectionError); "
             "details are in the server log",
             "RuntimeError: the retrieval backend failed (ConnectionError); "
