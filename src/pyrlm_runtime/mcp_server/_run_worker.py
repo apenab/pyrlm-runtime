@@ -341,7 +341,7 @@ def main() -> int:
     ).start()
     try:
         run(request, writer)
-    except Rejected as exc:
+    except (Rejected, BackendError) as exc:
         writer.write({"event": "error", "message": str(exc)})
         return 1
     except Exception as exc:

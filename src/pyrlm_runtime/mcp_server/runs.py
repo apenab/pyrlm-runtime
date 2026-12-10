@@ -297,6 +297,10 @@ class RunRegistry:
                     event = json.loads(line)
                     kind = event["event"]
                     if kind == "result":
+                        if event.get("finish_reason") not in _FINISH_REASONS:
+                            raise ValueError(
+                                f"unknown finish_reason {event.get('finish_reason')!r}"
+                            )
                         result = event
                         break
                     if kind == "error":
