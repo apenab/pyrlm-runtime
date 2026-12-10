@@ -163,8 +163,11 @@ run starts a worker process that builds its own `RLM` from the configuration,
 so the server must be able to rebuild everything the run needs from variables:
 either `RLM_FACTORY`, or an LLM (`LLM_MODEL` or `ADAPTER_FACTORY`) plus, when
 the server has a retriever, `ES_HOST` or `RETRIEVER_FACTORY`. A retriever or
-adapter passed to `build_server` as a live object cannot reach the worker; with
-`RLM_RUN=1` the server then refuses to start.
+adapter passed to `build_server` as a live object cannot reach the worker. With
+`RLM_RUN=1` the server refuses to start when the configuration cannot rebuild
+it. When the configuration can (`LLM_MODEL` or `ES_HOST` is set as well), the
+server starts and runs use the object built from the configuration, not the
+live one.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -419,7 +422,7 @@ All three return the same result:
 | `trace` | With `include_trace=true`: `step_id`, `kind`, `depth`, `code`, `output`, `error` (each cut to 500 characters), `tokens`, `elapsed_s` |
 | `next_action` | While running: the call to make next. Otherwise `null` |
 | `error` | Why a run failed, timed out or was cancelled. Otherwise `null` |
-| `truncated` | `true` when the oldest trace steps, then the end of the answer, were dropped so the response fits `MAX_RESPONSE_CHARS` |
+| `truncated` | `true` when the oldest trace steps, then the last `documents_read` ids, then the end of the answer, were dropped so the whole response fits `MAX_RESPONSE_CHARS` |
 
 | `status` | Meaning | Tool error |
 |---|---|---|
@@ -455,11 +458,13 @@ and the request as one JSON line on the worker's stdin and reads JSON lines of
 progress from its stdout. A timeout or a cancel kills the worker's whole
 process group at once (`SIGKILL`), even in the middle of an LLM call or a
 runaway regular expression; a thread could not be stopped that way. Processes
-the worker started die with it, unless they moved to a session of their own.
+the worker started die with it, unless they moved to a session or a process
+group of their own.
 A run ends as soon as its result line arrives: the server then kills what is
 left of the group, so a lingering thread or child cannot hold the answer back.
-A recorded kill always ends the run and frees its slot, even when an escaped
-child keeps the worker's output pipe open. A worker line longer than the
+A run also ends when the worker exits, even when an escaped child keeps the
+worker's output pipe open: the server reads only what the worker wrote before
+it exited and ignores anything written to the pipe after that. A worker line longer than the
 response cap allows ends the run as `failed`. The worker:
 
 - moves its JSON channel to a private file descriptor first and points its
@@ -531,8 +536,8 @@ needs `include_content=true` and is truncated. Previews are capped at
 `MAX_PREVIEW_CHARS` whatever the retriever returns. Every response stays
 within `MAX_RESPONSE_CHARS`, provided `MAX_DOCUMENT_CHARS` is below it (the
 defaults are), because `get_document` always returns the text slice. An
-`rlm_run` result drops its oldest trace steps, then cuts its answer, to fit,
-and says so in `truncated`. `METADATA_DENYLIST` removes fields from
+`rlm_run` result drops its oldest trace steps, then its last `documents_read`
+ids, then cuts its answer, to fit, and says so in `truncated`. `METADATA_DENYLIST` removes fields from
 results and refuses them as filter keys, because a filter on a hidden field
 reveals its value through which hits come back. A denied field's subfields
 (such as Elasticsearch's `ssn.keyword`) and its parent object are refused as
@@ -584,8 +589,10 @@ boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1` and the server
 logs a warning at start-up when it is allowed. See
 [SECURITY-MONTY.md](SECURITY-MONTY.md).
 
-**Run cost.** Each run spends up to `RLM_MAX_TOTAL_TOKENS` of the server's
-tokens and holds a slot for up to `RLM_TIMEOUT_S`. The server caps runs with
+**Run cost.** Each run stops once it has spent `RLM_MAX_TOTAL_TOKENS` of the
+server's tokens. The budget is checked after each model call, so the call that
+crosses it still completes and a run can end somewhat above the budget. A run
+holds a slot for up to `RLM_TIMEOUT_S`. The server caps runs with
 these limits, `MAX_CONCURRENT_RUNS` and the lease. As for `deep_search`, these
 are limits per process, not quotas per client.
 

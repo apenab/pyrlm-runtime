@@ -927,7 +927,8 @@ Bug fixes independientes de MCP, cada uno con su test de regresión. Mergeable y
 **Estado (2026-12-10):** G2 pasó (54 de 54 completadas en ambos brazos; 0 de 189 celdas
 Monty con error de sandbox) y PR-C implementa L3. Desviaciones respecto a este RFC, con su
 motivo, en la descripción de PR-C y en `docs/MCP.md`: L3 es **opt-in** (`RLM_RUN=1`) en vez
-de publicarse solo por capacidad, y `RLMRunResponse` añade un campo `error`.
+de publicarse solo por capacidad, y `RLMRunResponse` añade los campos `error` y
+`truncated`, y `progress.max_total_tokens`.
 
 | Task | Contenido |
 |---|---|

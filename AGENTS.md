@@ -61,7 +61,7 @@ extra (`pip install "pyrlm-runtime[mcp]"`). Rules:
 - `rlm_run` runs each RLM in a `_run_worker.py` subprocess (`subprocess.Popen`,
   never `multiprocessing`): config on stdin, JSONL on a private stdout fd. Only
   the per-run reader thread in `RunRegistry` writes a run's final state; cancel,
-  timeout and lease only kill the process. Monty is the default backend; the
+  timeout and lease only kill its process group. Monty is the default backend; the
   `python` REPL needs `allow_unsafe_python_repl`. Never log a `run_id`.
 - Run tests use the real subprocess: factories the worker imports live in
   `tests/_run_fakes.py`, and timeouts are injected through `ServerConfig`.
