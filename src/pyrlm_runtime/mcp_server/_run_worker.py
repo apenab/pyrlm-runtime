@@ -303,7 +303,7 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
         {
             "event": "result",
             "finish_reason": trace.finish_reason,
-            "answer": answer,
+            "answer": answer[: config.max_response_chars],
             "tokens_used": trace.total_tokens,
         }
     )

@@ -162,3 +162,8 @@ class RLMRunResponse(BaseModel):
     error: str | None = Field(
         default=None, description="Why a failed, timed out or cancelled run ended."
     )
+    truncated: bool = Field(
+        default=False,
+        description="True when trace steps or the end of the answer were dropped to fit the "
+        "response size cap.",
+    )

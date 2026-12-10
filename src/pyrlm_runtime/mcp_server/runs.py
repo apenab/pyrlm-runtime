@@ -183,7 +183,7 @@ class RunRegistry:
         return run_id
 
     def snapshot(self, run_id: str, *, include_trace: bool = False) -> RLMRunResponse:
-        """The run's current state. Renews its lease.
+        """The run's current state, within ``max_response_chars``. Renews its lease.
 
         Raises:
             NotFound: the id is unknown or the run has expired.
@@ -193,7 +193,7 @@ class RunRegistry:
             now = time.monotonic()
             run.last_seen = now
             running = run.status == "running"
-            return RLMRunResponse(
+            response = RLMRunResponse(
                 run_id=run_id,
                 status=run.status,
                 answer=run.answer,
@@ -209,6 +209,7 @@ class RunRegistry:
                 next_action=prompts.run_next_action(run_id) if running else None,
                 error=run.error,
             )
+        return _fit(response, self._config.max_response_chars)
 
     async def wait(self, run_id: str, timeout: float) -> None:
         """Return when the run has finished or after ``timeout`` seconds.
@@ -439,6 +440,32 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
     """
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _fit(response: RLMRunResponse, budget: int) -> RLMRunResponse:
+    """Fit ``response`` within ``budget`` serialised characters.
+
+    Drops the oldest trace steps first, then the end of the answer.
+    """
+    trace = list(response.trace or [])
+    answer = response.answer
+    while (excess := _size(response) - budget) > 0 and (trace or answer):
+        if trace:
+            trace.pop(0)
+        else:
+            answer = answer[: max(0, len(answer) - excess)]
+        response = response.model_copy(
+            update={
+                "trace": trace if response.trace is not None else None,
+                "answer": answer,
+                "truncated": True,
+            }
+        )
+    return response
+
+
+def _size(response: RLMRunResponse) -> int:
+    return len(json.dumps(response.model_dump(mode="json"), ensure_ascii=False))
 
 
 def _apply(run: _Run, kind: str, event: dict[str, Any]) -> None:
