@@ -183,10 +183,12 @@ adapter passed to `build_server` as a live object cannot reach the worker; with
 | `RUN_LEASE_S` | `60` | A run that nobody polls for this long is killed (`status: "cancelled"`) |
 | `RUN_TTL_S` | `600` | How long a finished run stays readable |
 | `MAX_CONTEXT_CHARS` | `200000` | Longest `context` a client may send. A longer one is refused, not truncated |
+| `MAX_QUERY_CHARS` | `10000` | Longest `query` a client may send to `rlm_run`. A longer one is refused |
 | `MAX_CONCURRENT_RUNS` | `2` | Runs at once in this process. One more is refused with "server busy", not queued |
 
-The worker reads the same secrets as the server (`LLM_API_KEY`, `ES_API_KEY`
-and the credentials the retriever reads) from the environment it inherits.
+The worker reads the secrets it needs (`LLM_API_KEY`, `ES_API_KEY` and the
+credentials the retriever reads) from the environment it inherits. The server
+removes `BEARER_TOKEN` from that environment: a worker never needs it.
 
 ## Programmatic use
 
@@ -257,7 +259,8 @@ The annotations tell clients what they may auto-approve and retry:
 
 Every tool returns
 structured content that matches its published output schema. Numeric arguments above a
-limit are clamped, and the response reports the value used. A failure is a tool
+limit are clamped, and the response reports the value used (for `rlm_run`, in
+`progress.max_steps` and `progress.max_total_tokens`). A failure is a tool
 error (`isError: true`), never an empty success.
 
 ### `search`
@@ -391,8 +394,8 @@ sees it.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `query` | required | The question. Must not be blank |
-| `context` | none | Text the agent works on, instead of or besides the index. Refused when longer than `MAX_CONTEXT_CHARS`. Required when the server has no retriever |
+| `query` | required | The question. Must not be blank. Refused when longer than `MAX_QUERY_CHARS` |
+| `context` | none | Text the agent works on, instead of or besides the index. Refused when longer than `MAX_CONTEXT_CHARS`. Required when the server has no retriever: its published schema then marks `context` required and the description says why |
 | `max_steps` | `RLM_MAX_STEPS` | Root steps, clamped to `[1, RLM_MAX_STEPS]` |
 | `max_total_tokens` | `RLM_MAX_TOTAL_TOKENS` | Token budget, clamped to `[1, RLM_MAX_TOTAL_TOKENS]` |
 
@@ -411,11 +414,12 @@ All three return the same result:
 | `run_id` | Handle of the run |
 | `status` | See below |
 | `answer` | Final answer, or `null` while running or when the run produced none |
-| `progress` | `root_steps`, `max_steps`, `subcalls`, `tokens_used`, `elapsed_s`. Only root steps count against `max_steps`; `tokens_used` counts each model call once |
+| `progress` | `root_steps`, `max_steps`, `subcalls`, `tokens_used`, `max_total_tokens`, `elapsed_s`. Only root steps count against `max_steps`, and the summary call a run makes when it reaches `max_steps` does not count; `tokens_used` counts each model call once. `max_steps` and `max_total_tokens` are the values after clamping |
 | `documents_read` | Ids the agent read by id (`es_get`, `es_get_pages` and the like), in order, at most 50. Search hits it only looked at are not listed |
 | `trace` | With `include_trace=true`: `step_id`, `kind`, `depth`, `code`, `output`, `error` (each cut to 500 characters), `tokens`, `elapsed_s` |
 | `next_action` | While running: the call to make next. Otherwise `null` |
 | `error` | Why a run failed, timed out or was cancelled. Otherwise `null` |
+| `truncated` | `true` when the oldest trace steps, then the end of the answer, were dropped so the response fits `MAX_RESPONSE_CHARS` |
 
 | `status` | Meaning | Tool error |
 |---|---|---|
@@ -426,7 +430,7 @@ All three return the same result:
 | `budget_exceeded` | Stopped at the token budget; `answer` is a best effort | no |
 | `loop_collapsed` | Stopped because it kept repeating itself | yes |
 | `timeout` | Killed at `RLM_TIMEOUT_S` | yes |
-| `cancelled` | Killed by `rlm_run_cancel`, by an expired lease, or because the client went away before it got the `run_id` | yes |
+| `cancelled` | Killed by `rlm_run_cancel`, by an expired lease, because the client went away before it got the `run_id`, or because the server shut down | yes |
 | `failed` | The worker could not build the run, raised, or died | yes |
 
 A tool error result (`isError: true`) carries the same structured body, so the
@@ -448,9 +452,15 @@ An unknown `run_id` and an expired one give the same error.
 (`python -m pyrlm_runtime.mcp_server._run_worker`), started with
 `subprocess.Popen`, not `multiprocessing`. The server sends the configuration
 and the request as one JSON line on the worker's stdin and reads JSON lines of
-progress from its stdout. A timeout or a cancel kills the process at once
-(`SIGKILL`), even in the middle of an LLM call or a runaway regular
-expression; a thread could not be stopped that way. The worker:
+progress from its stdout. A timeout or a cancel kills the worker's whole
+process group at once (`SIGKILL`), even in the middle of an LLM call or a
+runaway regular expression; a thread could not be stopped that way. Processes
+the worker started die with it, unless they moved to a session of their own.
+A run ends as soon as its result line arrives: the server then kills what is
+left of the group, so a lingering thread or child cannot hold the answer back.
+A recorded kill always ends the run and frees its slot, even when an escaped
+child keeps the worker's output pipe open. A worker line longer than the
+response cap allows ends the run as `failed`. The worker:
 
 - moves its JSON channel to a private file descriptor first and points its
   stdout at stderr, so nothing it prints reaches the channel or the MCP stream;
@@ -461,12 +471,33 @@ expression; a thread could not be stopped that way. The worker:
 - builds the `RLM` from the configuration or `RLM_FACTORY`, then overrides
   what the server owns: the step, subcall and token budgets, the Monty cell
   limit, `parallel_subcalls`, the cache (a fresh directory per run, created
-  and deleted by the server), the event listener, and the retriever, which it
-  wraps so every search the agent makes gets `BASE_FILTERS` and `MAX_TOP_K`
-  like `search` does;
+  and deleted by the server), the event listener, the adapters and the
+  retriever (see below);
 - refuses a `python` REPL unless `ALLOW_UNSAFE_PYTHON_REPL=1`.
 
 The server process itself never runs a REPL.
+
+**What the agent can reach.** Inside a run, the agent's `es_*` functions go
+through the same rules as the server's tools:
+
+- `es_search`, `es_vector_search` and `es_hybrid_search` (and the helpers built
+  on them) run only in modes listed in `SEARCH_MODES`, get `BASE_FILTERS` and
+  `MAX_TOP_K`, and have their filter keys checked against `METADATA_DENYLIST`,
+  `FILTERABLE_FIELDS` and the `*` rule. A refused search raises an error the
+  agent can read. Note that `es_hybrid_search_in_doc` filters on `doc_id`, so
+  with `FILTERABLE_FIELDS` set it works only when that list names `doc_id`.
+- Every hit and every read by id (`es_get`, `es_get_pages` and the like) has
+  the `METADATA_DENYLIST` fields removed.
+- Listing and reads by id are **not** scoped by `BASE_FILTERS`, as for
+  `get_document` and `get_pages`: `es_list_logical_doc_ids` lists every logical
+  document in the index, and `es_get` reads any id.
+- A failure of the retriever or of the LLM inside a cell reaches the agent,
+  and so the trace and the answer, only as its type and a generic message,
+  such as `the retrieval backend failed (ConnectionError)`; the detail goes to
+  the server log. An unknown id still raises `KeyError`. Errors in the agent's
+  own code stay readable to the agent.
+- `repl_extensions` and `doc_tools` of an `RLM_FACTORY` RLM are operator code:
+  the server neither scopes nor sanitizes them.
 
 ### Retriever contract
 
@@ -499,7 +530,9 @@ limits or quotas, put a gateway in front of the server.
 needs `include_content=true` and is truncated. Previews are capped at
 `MAX_PREVIEW_CHARS` whatever the retriever returns. Every response stays
 within `MAX_RESPONSE_CHARS`, provided `MAX_DOCUMENT_CHARS` is below it (the
-defaults are), because `get_document` always returns the text slice. `METADATA_DENYLIST` removes fields from
+defaults are), because `get_document` always returns the text slice. An
+`rlm_run` result drops its oldest trace steps, then cuts its answer, to fit,
+and says so in `truncated`. `METADATA_DENYLIST` removes fields from
 results and refuses them as filter keys, because a filter on a hidden field
 reveals its value through which hits come back. A denied field's subfields
 (such as Elasticsearch's `ssn.keyword`) and its parent object are refused as
@@ -509,14 +542,16 @@ could reach a denied field. `FILTERABLE_FIELDS` narrows the filter keys
 further.
 
 **`BASE_FILTERS` is not an access boundary.** It scopes every search, but reads
-by id (`get_document`, `get_pages`) skip it. To separate tenants, use an
+by id (`get_document`, `get_pages`, and inside a run `es_get`, `es_get_pages`
+and `es_list_logical_doc_ids`) skip it. To separate tenants, use an
 Elasticsearch API key with document-level security, or one index per tenant.
 
 **Error messages.** A backend failure reaches the client as the exception type
 only, such as `the retrieval backend failed (ConnectionError)`. The full error,
 which can name hosts or indexes, goes to the server log on stderr. A failed
 LLM call in `deep_search` reaches the client only as the `degraded` field; its
-error goes to the server log.
+error goes to the server log. In `rlm_run`, retriever and LLM failures reach
+the agent, the trace and the `error` field as the type and a generic message.
 
 **LLM cost.** Every `deep_search` call spends the server's LLM tokens. The
 server caps it with `DEEP_SEARCH_MAX_EFFORT`, `MAX_CONCURRENT_DEEP_SEARCH` and
@@ -535,10 +570,16 @@ also holds tools that change systems.
 
 **Code from documents.** Indexed documents are untrusted input. Through
 `rlm_run`, a document can steer the agent into writing code. That code runs in
-Monty, a sandbox interpreter with no imports, files or network, inside a
-separate process that a timeout kills. The process isolates resources (CPU,
-memory, hangs), not privileges: it runs as the server's user with the server's
-environment. The `python` REPL is `exec()` with a whitelist, not a security
+Monty, a sandbox interpreter, inside a separate process that a timeout
+kills. Monty has no file, environment or network access: `open` is not
+defined, `os.getenv` and `os.environ` raise, and `socket`, `subprocess`,
+`json` and `re` cannot be imported. `import os`, `import sys` and
+`import pathlib` do succeed, as stubs. Monty does not protect what the server
+puts into the sandbox: the host functions (`es_*`, `llm_query`, and an
+`RLM_FACTORY` RLM's `repl_extensions` and `doc_tools`) run as ordinary Python
+in the worker, with arguments the agent chooses. The process isolates
+resources (CPU, memory, hangs), not privileges: it runs as the server's user
+with the server's environment, less `BEARER_TOKEN`. The `python` REPL is `exec()` with a whitelist, not a security
 boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1` and the server
 logs a warning at start-up when it is allowed. See
 [SECURITY-MONTY.md](SECURITY-MONTY.md).
