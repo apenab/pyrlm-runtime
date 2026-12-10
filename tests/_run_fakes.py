@@ -10,6 +10,9 @@ behaviour with ``monkeypatch.setenv(SCENARIO, ...)``. Scenarios:
 - ``die``: the first model call ends the process with exit code 7.
 - ``noisy``: like ``answer``, printing a forged result line on stdout first.
 - ``nap``: one cell naps for a second, then the agent answers ``rested``.
+- ``script``: the model gives the replies listed as JSON in ``REPLIES``, then
+  answers ``done``; the reply ``RAISE`` makes that call fail with a message
+  that holds a secret.
 
 Every model call first writes the worker's pid to the file named by
 ``MARKER``, when that variable is set, so a test knows the worker is up and
@@ -24,13 +27,16 @@ import sys
 import time
 from typing import Any
 
-from _mcp_fakes import PagedRetriever
+from _mcp_fakes import DEFAULT_DOCS, PagedRetriever
 
 from pyrlm_runtime import RLM, MontyLimits
 from pyrlm_runtime.adapters import ModelResponse, Usage
 
 SCENARIO = "PYRLM_TEST_RUN_SCENARIO"
 MARKER = "PYRLM_TEST_RUN_MARKER"
+REPLIES = "PYRLM_TEST_RUN_REPLIES"
+RAISE = "<raise>"
+SECRET = "sk-ADAPTER-SECRET"
 
 READ_CELL = '```python\ndoc = es_get("a-p1")\nprint(doc["content"][:5])\n```'
 NAP_CELL = "```python\nnap(1.0)\nx = 1\nprint('napped')\n```"
@@ -59,6 +65,12 @@ class ScenarioAdapter:
 
     def _reply(self) -> str:
         first = self.calls == 1
+        if self.scenario == "script":
+            replies = json.loads(os.environ.get(REPLIES, "[]"))
+            reply = replies[self.calls - 1] if self.calls <= len(replies) else "FINAL: done"
+            if reply == RAISE:
+                raise RuntimeError(f"LLM refused: key {SECRET} at /srv/internal/llm.py")
+            return reply
         if self.scenario == "block":
             time.sleep(60)
         if self.scenario == "die":
@@ -84,6 +96,13 @@ def make_adapter() -> ScenarioAdapter:
 
 def make_retriever() -> PagedRetriever:
     return PagedRetriever()
+
+
+def make_sensitive_retriever() -> PagedRetriever:
+    """A retriever whose every unit carries an ``ssn`` in its metadata."""
+    return PagedRetriever(
+        [{**doc, "metadata": {**doc["metadata"], "ssn": "111-22-3333"}} for doc in DEFAULT_DOCS]
+    )
 
 
 def make_rlm() -> RLM:

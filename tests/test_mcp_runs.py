@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -16,11 +17,12 @@ pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
 from _mcp_fakes import PagedRetriever  # noqa: E402
-from _run_fakes import MARKER, SCENARIO  # noqa: E402
+from _run_fakes import MARKER, REPLIES, SCENARIO  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
 from pyrlm_runtime.mcp_server import ConfigError, ServerConfig, build_server  # noqa: E402
+from pyrlm_runtime.mcp_server._run_worker import JsonlWriter, run  # noqa: E402
 from pyrlm_runtime.mcp_server.runs import WORKER_ARGV  # noqa: E402
 
 pytestmark = [
@@ -54,6 +56,41 @@ def scenario(monkeypatch):
         monkeypatch.setenv(SCENARIO, name)
 
     return choose
+
+
+@pytest.fixture
+def run_cells(tmp_path, monkeypatch):
+    """Run the worker's agent in this process on scripted model replies.
+
+    Returns the summaries of its ``repl_exec`` steps, as a client reads them.
+    """
+
+    def go(replies: list[str], **overrides) -> list[dict]:
+        monkeypatch.setenv(SCENARIO, "script")
+        monkeypatch.setenv(REPLIES, json.dumps(replies))
+        request = {
+            "config": ServerConfig(**{**RUN_CONFIG, **overrides}).model_dump(mode="json"),
+            "query": "q",
+            "context": None,
+            "max_steps": len(replies) + 2,
+            "max_total_tokens": 1_000_000,
+            "cache_dir": str(tmp_path / "cache"),
+            "sys_path": [],
+        }
+        stream = io.StringIO()
+        run(request, JsonlWriter(stream))
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        return [
+            event["step"]
+            for event in events
+            if event["event"] == "step" and event["step"]["kind"] == "repl_exec"
+        ]
+
+    return go
+
+
+def _cell(code: str) -> str:
+    return f"```python\n{code}\n```"
 
 
 def _client(retriever=None, **overrides) -> Client:
@@ -414,3 +451,38 @@ def test_agent_searches_get_the_server_scope_and_reads_are_recorded():
     assert {hit["logical_doc_id"] for hit in hits} == {"a"}
     assert read == ["a-p1", "a"]
     assert not hasattr(RecordingRetriever(raw, config, read.append), "list_logical_doc_ids")
+
+
+class TestAgentDataRules:
+    def test_denied_metadata_cannot_be_filtered_on_or_read(self, run_cells):
+        steps = run_cells(
+            [
+                _cell('es_search("revenue", filters={"ssn": "111-22-3333"})'),
+                _cell('print([hit["metadata"] for hit in es_search("revenue")])'),
+                _cell('print(es_get("a-p1")["metadata"])'),
+                _cell('print([page["metadata"] for page in es_get_pages("a", pages=[1])])'),
+            ],
+            retriever_factory="_run_fakes:make_sensitive_retriever",
+            metadata_denylist=("ssn",),
+        )
+
+        assert "filter key 'ssn' is not allowed" in steps[0]["error"]
+        for step in steps[1:]:
+            assert step["error"] is None
+            assert "'doc_id': 'a'" in step["output"]
+            assert "ssn" not in step["output"]
+
+    def test_searches_follow_the_servers_filter_keys_and_modes(self, run_cells):
+        steps = run_cells(
+            [
+                _cell('es_hybrid_search("revenue", filters={"page_num": 1})'),
+                _cell('es_search("revenue")'),
+                _cell('print(len(es_hybrid_search("revenue", filters={"doc_id": "a"})))'),
+            ],
+            search_modes=("hybrid",),
+            filterable_fields=("doc_id",),
+        )
+
+        assert "filter key 'page_num' is not allowed" in steps[0]["error"]
+        assert "search mode 'lexical' is not available" in steps[1]["error"]
+        assert (steps[2]["error"], steps[2]["output"]) == (None, "2\n")
