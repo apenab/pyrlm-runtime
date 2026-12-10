@@ -165,8 +165,8 @@ either `RLM_FACTORY`, or an LLM (`LLM_MODEL` or `ADAPTER_FACTORY`) plus, when
 the server has a retriever, `ES_HOST` or `RETRIEVER_FACTORY`. A retriever or
 adapter passed to `build_server` as a live object cannot reach the worker. With
 `RLM_RUN=1` the server refuses to start when the configuration cannot rebuild
-it. When the configuration can (`LLM_MODEL` or `ES_HOST` is set as well), the
-server starts and runs use the object built from the configuration, not the
+it. When the configuration can (`RLM_FACTORY`, `LLM_MODEL` or `ADAPTER_FACTORY`,
+and `ES_HOST` or `RETRIEVER_FACTORY`, are set as well), the server starts and runs use the object built from the configuration, not the
 live one.
 
 | Variable | Default | Meaning |
@@ -422,7 +422,7 @@ All three return the same result:
 | `trace` | With `include_trace=true`: `step_id`, `kind`, `depth`, `code`, `output`, `error` (each cut to 500 characters), `tokens`, `elapsed_s` |
 | `next_action` | While running: the call to make next. Otherwise `null` |
 | `error` | Why a run failed, timed out or was cancelled, at most 2,000 characters. Otherwise `null` |
-| `truncated` | `true` when the oldest trace steps, then the last `documents_read` ids, then the end of the answer, were dropped so the whole response fits `MAX_RESPONSE_CHARS` |
+| `truncated` | `true` when the oldest trace steps, then the last `documents_read` ids, then the end of the answer, were dropped so the response fits `MAX_RESPONSE_CHARS`. This holds when the cap leaves room for the fields that are never cut (run id, status, progress, `next_action`, an error of up to 2,000 characters): about 2,400 characters or more. The default cap is far above that |
 
 | `status` | Meaning | Tool error |
 |---|---|---|
@@ -463,8 +463,13 @@ group of their own.
 A run ends as soon as its result line arrives: the server then kills what is
 left of the group, so a lingering thread or child cannot hold the answer back.
 A run also ends when the worker exits, even when an escaped child keeps the
-worker's output pipe open: the server reads only what the worker wrote before
-it exited and ignores anything written to the pipe after that. A worker line longer than the
+worker's output pipe open: when the server sees the worker exit, it reads what
+is in the pipe at that moment and stops, so an escaped child cannot keep a run
+running. It cannot tell who wrote those bytes, so code that runs inside the
+worker as ordinary Python (a factory's `repl_extensions` or `doc_tools`, or the
+unsafe `python` REPL) can forge a result line, for example from a child that
+writes as the worker dies. Agent code in Monty cannot start processes or write
+to the pipe. A worker line longer than the
 response cap allows ends the run as `failed`. The worker:
 
 - moves its JSON channel to a private file descriptor first and points its
@@ -589,8 +594,10 @@ puts into the sandbox: the host functions (`es_*`, `llm_query`, and an
 in the worker, with arguments the agent chooses. The process isolates
 resources (CPU, memory, hangs), not privileges: it runs as the server's user
 with the server's environment, less `BEARER_TOKEN`. The `python` REPL is `exec()` with a whitelist, not a security
-boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1` and the server
-logs a warning at start-up when it is allowed. See
+boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1`. The server logs
+a warning at start-up when `REPL_BACKEND=python`; it logs none when
+`ALLOW_UNSAFE_PYTHON_REPL=1` is set with an `RLM_FACTORY` and the Monty
+backend, even though the factory's RLM may then use the python REPL. See
 [SECURITY-MONTY.md](SECURITY-MONTY.md).
 
 **Run cost.** Each run stops once it has spent `RLM_MAX_TOTAL_TOKENS` of the

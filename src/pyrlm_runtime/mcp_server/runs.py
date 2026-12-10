@@ -442,9 +442,10 @@ def _read_lines(proc: subprocess.Popen[bytes], max_bytes: int) -> Iterator[bytes
 
     A child that left the worker's group can hold the pipe open, and write to
     it, after the worker is gone. So before each read this checks, without
-    reaping, whether the worker has exited; once it has, it reads only the
-    bytes already in the pipe, which hold everything the worker wrote (it
-    cannot exit while blocked on a full pipe), and stops.
+    reaping, whether the worker has exited; once it has, it reads the bytes in
+    the pipe at that moment, which hold everything the worker wrote (it cannot
+    exit while blocked on a full pipe), and stops. The bytes carry no writer:
+    a child that writes before the exit is seen can still put a line in them.
 
     Raises:
         _LineTooLong: a line, complete or not, passed ``max_bytes``.
