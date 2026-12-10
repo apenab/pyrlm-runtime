@@ -8,8 +8,10 @@ index without writing Python.
 The server publishes the retrieval tools `search`, `get_document` and
 `get_pages`, which call no LLM. When you also configure an LLM, it publishes
 `deep_search`, which rewrites the query and reranks the results with that LLM.
-The design and the planned `rlm_run` tools are in
-[RFC-0001](MCP-SERVER-RFC.md).
+When you turn them on, it also publishes `rlm_run`, `rlm_run_status` and
+`rlm_run_cancel`, which hand a question to a Recursive Language Model agent
+that runs in its own process (see [`rlm_run`](#rlm_run-rlm_run_status-rlm_run_cancel)).
+The design is in [RFC-0001](MCP-SERVER-RFC.md).
 
 ## Install
 
@@ -154,6 +156,38 @@ and a message on stderr.
 The `vertex_ai` adapter is not offered as a provider: its timeout relies on a
 signal, which does not fire in the worker threads that run `deep_search`.
 
+### `rlm_run`
+
+The `rlm_run` tools are off by default. Set `RLM_RUN=1` to publish them. Each
+run starts a worker process that builds its own `RLM` from the configuration,
+so the server must be able to rebuild everything the run needs from variables:
+either `RLM_FACTORY`, or an LLM (`LLM_MODEL` or `ADAPTER_FACTORY`) plus, when
+the server has a retriever, `ES_HOST` or `RETRIEVER_FACTORY`. A retriever or
+adapter passed to `build_server` as a live object cannot reach the worker; with
+`RLM_RUN=1` the server then refuses to start.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RLM_RUN` | `0` | `1` publishes `rlm_run`, `rlm_run_status` and `rlm_run_cancel` |
+| `RLM_FACTORY` | none | `pkg.module:callable` that returns an `RLM`. Called with no arguments, once per run, in the worker. Requires `RLM_RUN=1`. Without it the worker builds `RLM(adapter=..., retriever=..., repl_backend=REPL_BACKEND)` from the LLM and retriever variables |
+| `REPL_BACKEND` | `monty` | REPL of runs built from variables: `monty` or `python` |
+| `ALLOW_UNSAFE_PYTHON_REPL` | `0` | `1` allows the `python` REPL, for `REPL_BACKEND` and for an `RLM_FACTORY` RLM. Without it `REPL_BACKEND=python` stops the server at start-up, and a factory RLM with `repl_backend="python"` fails its run |
+| `RLM_MAX_STEPS` | `12` | Upper bound for `max_steps`, the root steps of a run |
+| `RLM_MAX_SUBCALLS` | `50` | Subcalls a run may make |
+| `RLM_MAX_TOTAL_TOKENS` | `200000` | Upper bound for `max_total_tokens` |
+| `RLM_PARALLEL_SUBCALLS` | `0` | `1` runs a run's batched subcalls in parallel threads |
+| `RLM_TIMEOUT_S` | `300` | A run still going after this time is killed (`status: "timeout"`) |
+| `RLM_CELL_TIMEOUT_S` | `120` | Wall-clock limit of one Monty cell, including the LLM and retrieval calls it makes. Replaces the limit of an `RLM_FACTORY` RLM |
+| `RLM_SYNC_WAIT_S` | `20` | How long `rlm_run` waits for the answer before it returns a `run_id` |
+| `RLM_STATUS_MAX_WAIT_S` | `25` | Upper bound for the `wait_s` of `rlm_run_status` |
+| `RUN_LEASE_S` | `60` | A run that nobody polls for this long is killed (`status: "cancelled"`) |
+| `RUN_TTL_S` | `600` | How long a finished run stays readable |
+| `MAX_CONTEXT_CHARS` | `200000` | Longest `context` a client may send. A longer one is refused, not truncated |
+| `MAX_CONCURRENT_RUNS` | `2` | Runs at once in this process. One more is refused with "server busy", not queued |
+
+The worker reads the same secrets as the server (`LLM_API_KEY`, `ES_API_KEY`
+and the credentials the retriever reads) from the environment it inherits.
+
 ## Programmatic use
 
 ```python
@@ -205,12 +239,23 @@ app = Starlette(routes=[Mount("/rag", app=mcp_app)], lifespan=lifespan)
 The server publishes a tool only when it can serve it. `search` and
 `get_document` need a retriever. `get_pages` also needs the retriever to have a
 `get_pages` method, which `ElasticsearchRetriever` has. `deep_search` needs a
-retriever and an LLM. With no retriever the server refuses to start. The
-server's `instructions` mention only the published tools.
+retriever and an LLM. The `rlm_run` tools need `RLM_RUN=1` (see
+[Configuration](#rlm_run)); with them, a server without a retriever starts and
+publishes only those three, and `rlm_run` then requires `context`. With nothing
+to publish the server refuses to start. The server's `instructions` mention
+only the published tools.
 
-Every tool is annotated read-only. `search`, `get_document` and `get_pages` are
-also annotated idempotent; `deep_search` is not, because every call spends LLM
-tokens and a client should not retry it on its own. Every tool returns
+The annotations tell clients what they may auto-approve and retry:
+
+| Tool | Read-only | Idempotent | Why |
+|---|---|---|---|
+| `search`, `get_document`, `get_pages` | yes | yes | Pure reads |
+| `deep_search` | yes | no | Every call spends LLM tokens; a client should not retry it on its own |
+| `rlm_run` | no | no | Starts a run on the server and is the most expensive tool |
+| `rlm_run_status` | yes | yes | Clients call it repeatedly by design |
+| `rlm_run_cancel` | no | yes | Changes a run; cancelling twice does no harm |
+
+Every tool returns
 structured content that matches its published output schema. Numeric arguments above a
 limit are clamped, and the response reports the value used. A failure is a tool
 error (`isError: true`), never an empty success.
@@ -326,6 +371,103 @@ busy" tool error at once. When a call is cancelled, for example by the
 client, the pipeline stops before its next LLM call; its slot comes back when
 the LLM call in progress ends.
 
+### `rlm_run`, `rlm_run_status`, `rlm_run_cancel`
+
+`rlm_run` hands a question to a Recursive Language Model agent. The agent
+searches and reads the index, or the `context` you send, by writing code that
+runs in a sandbox, and returns a final answer. Use it for questions that need
+many documents, aggregation, comparison or several reasoning hops. It is the
+most expensive tool.
+
+A run can take minutes, longer than most clients wait for one tool call. So
+`rlm_run` waits up to `RLM_SYNC_WAIT_S` (20 s). If the run finishes in that
+time, the result holds the answer. If not, the result has `status: "running"`
+and a `run_id`, and the client calls `rlm_run_status` until the status is no
+longer `running`. Every running result also carries `next_action`, the exact
+call to make next, so a client model that skims the tool description still
+sees it.
+
+`rlm_run`:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `query` | required | The question. Must not be blank |
+| `context` | none | Text the agent works on, instead of or besides the index. Refused when longer than `MAX_CONTEXT_CHARS`. Required when the server has no retriever |
+| `max_steps` | `RLM_MAX_STEPS` | Root steps, clamped to `[1, RLM_MAX_STEPS]` |
+| `max_total_tokens` | `RLM_MAX_TOTAL_TOKENS` | Token budget, clamped to `[1, RLM_MAX_TOTAL_TOKENS]` |
+
+`rlm_run_status(run_id, wait_s=20, include_trace=false)` waits up to `wait_s`
+seconds (clamped to `RLM_STATUS_MAX_WAIT_S`) for the run to finish, then
+returns its state. It returns as soon as the run finishes. The wait holds no
+server thread. `include_trace=true` adds the last 50 steps.
+
+`rlm_run_cancel(run_id)` kills the run and returns its final state. Cancelling
+a finished run returns its state unchanged.
+
+All three return the same result:
+
+| Field | Meaning |
+|---|---|
+| `run_id` | Handle of the run |
+| `status` | See below |
+| `answer` | Final answer, or `null` while running or when the run produced none |
+| `progress` | `root_steps`, `max_steps`, `subcalls`, `tokens_used`, `elapsed_s`. Only root steps count against `max_steps`; `tokens_used` counts each model call once |
+| `documents_read` | Ids the agent read by id (`es_get`, `es_get_pages` and the like), in order, at most 50. Search hits it only looked at are not listed |
+| `trace` | With `include_trace=true`: `step_id`, `kind`, `depth`, `code`, `output`, `error` (each cut to 500 characters), `tokens`, `elapsed_s` |
+| `next_action` | While running: the call to make next. Otherwise `null` |
+| `error` | Why a run failed, timed out or was cancelled. Otherwise `null` |
+
+| `status` | Meaning | Tool error |
+|---|---|---|
+| `running` | Still going | no |
+| `completed` | Final answer | no |
+| `no_answer` | The agent finished without finding an answer | no |
+| `max_steps` | Stopped at `max_steps`; `answer` is a best effort | no |
+| `budget_exceeded` | Stopped at the token budget; `answer` is a best effort | no |
+| `loop_collapsed` | Stopped because it kept repeating itself | yes |
+| `timeout` | Killed at `RLM_TIMEOUT_S` | yes |
+| `cancelled` | Killed by `rlm_run_cancel`, by an expired lease, or because the client went away before it got the `run_id` | yes |
+| `failed` | The worker could not build the run, raised, or died | yes |
+
+A tool error result (`isError: true`) carries the same structured body, so the
+client still sees the progress and the reason.
+
+**Lease.** A run lives while someone polls it. When nobody calls
+`rlm_run_status` for `RUN_LEASE_S` (60 s), the server kills it. A status call
+that is waiting holds the lease. If the client goes away while `rlm_run` is
+still waiting, before it gets the `run_id`, the server kills the run at once,
+because nobody could ever ask for it.
+
+**`run_id` is the only key.** The server has no notion of who started a run.
+Whoever has the `run_id` can read and cancel the run, so share it like a
+secret; anyone who shares the bearer token can use a `run_id` they obtain. The
+server makes it with `secrets.token_urlsafe(32)` and never writes it to a log.
+An unknown `run_id` and an expired one give the same error.
+
+**How a run runs.** Each run is a separate Python process
+(`python -m pyrlm_runtime.mcp_server._run_worker`), started with
+`subprocess.Popen`, not `multiprocessing`. The server sends the configuration
+and the request as one JSON line on the worker's stdin and reads JSON lines of
+progress from its stdout. A timeout or a cancel kills the process at once
+(`SIGKILL`), even in the middle of an LLM call or a runaway regular
+expression; a thread could not be stopped that way. The worker:
+
+- moves its JSON channel to a private file descriptor first and points its
+  stdout at stderr, so nothing it prints reaches the channel or the MCP stream;
+- logs at WARNING to the server's stderr, so the answer and the documents do
+  not land in the log;
+- kills itself when the server's end of its stdin closes, so a server that dies
+  (out of memory, `SIGKILL`) leaves no run spending tokens;
+- builds the `RLM` from the configuration or `RLM_FACTORY`, then overrides
+  what the server owns: the step, subcall and token budgets, the Monty cell
+  limit, `parallel_subcalls`, the cache (a fresh directory per run, created
+  and deleted by the server), the event listener, and the retriever, which it
+  wraps so every search the agent makes gets `BASE_FILTERS` and `MAX_TOP_K`
+  like `search` does;
+- refuses a `python` REPL unless `ALLOW_UNSAFE_PYTHON_REPL=1`.
+
+The server process itself never runs a REPL.
+
 ### Retriever contract
 
 A custom retriever implements `RetrieverProtocol`. Search hits are dicts with
@@ -391,7 +533,22 @@ it. The server instructions tell clients to treat returned text as data, and
 the integrator must account for this risk, for example when the client agent
 also holds tools that change systems.
 
-**Configuration is trusted.** `RETRIEVER_FACTORY` and `ADAPTER_FACTORY` import
+**Code from documents.** Indexed documents are untrusted input. Through
+`rlm_run`, a document can steer the agent into writing code. That code runs in
+Monty, a sandbox interpreter with no imports, files or network, inside a
+separate process that a timeout kills. The process isolates resources (CPU,
+memory, hangs), not privileges: it runs as the server's user with the server's
+environment. The `python` REPL is `exec()` with a whitelist, not a security
+boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1` and the server
+logs a warning at start-up when it is allowed. See
+[SECURITY-MONTY.md](SECURITY-MONTY.md).
+
+**Run cost.** Each run spends up to `RLM_MAX_TOTAL_TOKENS` of the server's
+tokens and holds a slot for up to `RLM_TIMEOUT_S`. The server caps runs with
+these limits, `MAX_CONCURRENT_RUNS` and the lease. As for `deep_search`, these
+are limits per process, not quotas per client.
+
+**Configuration is trusted.** `RETRIEVER_FACTORY`, `ADAPTER_FACTORY` and `RLM_FACTORY` import
 and run the code they name, and `REWRITE_PROMPT_FILE` is sent to the LLM as
 the system prompt. Treat the server's environment like code, for example when it comes from
 a Kubernetes ConfigMap.
@@ -424,6 +581,23 @@ patches `requests` for the whole process.
   `close()` method is closed when the command exits.
 - `deep_search` slots are counted per process. Several replicas behind a load
   balancer each allow `MAX_CONCURRENT_DEEP_SEARCH` calls.
+- `rlm_run` needs a single server process. Runs live in the memory of the
+  process that started them, so behind a load balancer `rlm_run_status` can
+  reach a replica that never heard of the `run_id` and answers "not found".
+  Run one replica with one worker process, or route by `run_id`. A server
+  restart loses every run.
+- Each run is a Python process with its own copy of the library, the adapter
+  and the retriever client. A worker with an in-memory retriever and a scripted
+  adapter measured about 70 MB of resident memory; an SDK such as Vertex AI
+  adds about 250 MB. Size `MAX_CONCURRENT_RUNS` with this.
+- Monty checks its cell time limit when the cell takes its next step. A cell
+  whose last statement is a slow LLM or retrieval call runs past
+  `RLM_CELL_TIMEOUT_S` until that call returns; `RLM_TIMEOUT_S` still bounds
+  the run.
+- A run takes about half a second to start, mostly imports.
+- Every `rlm_run_status` call is a turn of the client's model. A five-minute
+  run polled with the default waits takes about 15 calls. The long poll keeps
+  this low, but a client with a cap on tool calls per task can hit it.
 - `CACHE_DIR` grows without limit; nothing evicts old entries.
 - The built-in rewrite prompt is generic. A prompt written for your domain
   (`REWRITE_PROMPT_FILE`) can produce better rewrites. The default effort stays

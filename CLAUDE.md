@@ -29,13 +29,16 @@ src/pyrlm_runtime/
   router.py       # Router for model selection
   retrieval.py    # ElasticsearchRetriever: hybrid search, page-aware ops, RRF
   adapters/       # LLM adapters (base, openai_compat, generic_chat, fake)
-  mcp_server/     # Optional MCP server (extra "mcp"): retrieval as MCP tools
+  mcp_server/     # Optional MCP server (extra "mcp"): retrieval and rlm_run as MCP tools
     config.py     # ServerConfig (JSON, no secrets), Secrets, from_env, build_retriever,
                   #   build_adapter
     schemas.py    # Tool output models: the client contract
     service.py    # RetrievalService, ScopedRetriever; never imports mcp
     deep_search.py # DeepSearchService, effort table, DeadlineAdapter; never imports mcp
-    server.py     # build_server: capability matrix, tool registration, deep_search slots
+    runs.py       # RunRegistry: rlm_run workers, slots, lease, timeout, TTL; never imports mcp
+    _run_worker.py # rlm_run subprocess: request on stdin, JSONL events, parent-EOF watchdog
+    server.py     # build_server: capability matrix, tool registration, deep_search slots,
+                  #   rlm_run tools
     security.py   # build_asgi_app, run_server, start-up guard, bearer middleware
     stdio.py      # claim_stdio: protocol on private fds, fd 1 -> stderr
     prompts.py    # Tool descriptions, server instructions, rewrite prompt
@@ -100,14 +103,21 @@ Both expose: `exec(code) -> ExecResult`, `get(name)`, `set(name, value)`
 extra (`pip install "pyrlm-runtime[mcp]"`). Rules:
 
 - It imports only the public API of `pyrlm_runtime`, like an external consumer.
-- `service.py` and `deep_search.py` hold the logic and never import `mcp`;
-  `server.py` is the thin MCP adapter.
+- `service.py`, `deep_search.py` and `runs.py` hold the logic and never import
+  `mcp`; `server.py` is the thin MCP adapter.
 - Tools are published by capability through the table in `server.py`.
 - Importing `pyrlm_runtime` must not import `mcp` (`tests/test_mcp_imports.py`).
 - On stdio, stdout is the protocol channel: `claim_stdio()` (in `stdio.py`)
   moves the protocol to private descriptors and points fd 1 at stderr before
   any user code runs. Log to stderr and never run a `PythonREPL` in the server
   process.
+- `rlm_run` runs each RLM in a `_run_worker.py` subprocess (`subprocess.Popen`,
+  never `multiprocessing`): config on stdin, JSONL on a private stdout fd. Only
+  the per-run reader thread in `RunRegistry` writes a run's final state; cancel,
+  timeout and lease only kill the process. Monty is the default backend; the
+  `python` REPL needs `allow_unsafe_python_repl`. Never log a `run_id`.
+- Run tests use the real subprocess: factories the worker imports live in
+  `tests/_run_fakes.py`, and timeouts are injected through `ServerConfig`.
 
 Design: `docs/MCP-SERVER-RFC.md`. User guide: `docs/MCP.md`.
 

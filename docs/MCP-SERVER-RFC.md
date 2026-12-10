@@ -21,7 +21,7 @@ La superficie se organiza en **tres capas de coste creciente**:
 |---|---|---|---|---|---|
 | **L1 — Primitivas** | `search`, `get_document`, `get_pages` | Acceso al `RetrieverProtocol` | No | ms | **Fase 1** |
 | **L2 — Pipeline** | `deep_search` | rewrite → fan-out → `union_pool` → `ListwiseReranker` | Sí, acotado | 5–60 s | **Fase 1** |
-| **L3 — Loop RLM** | `rlm_run`, `rlm_run_status`, `rlm_run_cancel` | Loop recursivo completo, REPL Monty, proceso aislado | Sí, presupuestado | 30 s – min | **Fase 2, condicionada** (§10) |
+| **L3 — Loop RLM** | `rlm_run`, `rlm_run_status`, `rlm_run_cancel` | Loop recursivo completo, REPL Monty, proceso aislado | Sí, presupuestado | 30 s – min | **Fase 2**: G2 pasó el 2026-12-10; implementada en PR-C, opt-in con `RLM_RUN=1` |
 
 Las tools se registran **por capacidad**: lo que no está configurado no se publica.
 
@@ -923,6 +923,11 @@ Bug fixes independientes de MCP, cada uno con su test de regresión. Mergeable y
 | T-C05 | **G2:** pre-registrar ≥ 50 queries, correr la comparación pareada, aplicar la regla, registrar el resultado |
 
 ### PR-C — `feat(mcp): rlm_run tools` (solo si G2 pasa)
+
+**Estado (2026-12-10):** G2 pasó (54 de 54 completadas en ambos brazos; 0 de 189 celdas
+Monty con error de sandbox) y PR-C implementa L3. Desviaciones respecto a este RFC, con su
+motivo, en la descripción de PR-C y en `docs/MCP.md`: L3 es **opt-in** (`RLM_RUN=1`) en vez
+de publicarse solo por capacidad, y `RLMRunResponse` añade un campo `error`.
 
 | Task | Contenido |
 |---|---|
