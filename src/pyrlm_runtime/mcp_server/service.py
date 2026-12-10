@@ -278,7 +278,7 @@ class RetrievalService:
         try:
             raw = self._scoped.get(doc_id)
         except Exception as exc:
-            if isinstance(exc, LookupError) or type(exc).__name__ == "NotFoundError":
+            if is_not_found(exc):
                 raise NotFound(f"document {doc_id!r} not found") from exc
             raise
         if not raw:
@@ -330,6 +330,11 @@ def search_with(
     """Run ``query`` through the retriever method that implements ``mode``."""
     method = getattr(retriever, _SEARCH_METHODS[mode])
     return method(query, top_k=top_k, filters=filters)
+
+
+def is_not_found(exc: BaseException) -> bool:
+    """True when a retriever raised ``exc`` because the id it was given does not exist."""
+    return isinstance(exc, LookupError) or type(exc).__name__ == "NotFoundError"
 
 
 def _touches_denied_field(key: str, denylist: Sequence[str]) -> bool:

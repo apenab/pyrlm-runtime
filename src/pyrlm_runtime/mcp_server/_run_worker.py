@@ -21,14 +21,15 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TextIO
 
 from pyrlm_runtime import RLM, Context, MontyLimits, Policy, Trace, TraceStep
 
 from .config import ENV_PREFIX, Secrets, ServerConfig, build_adapter, build_retriever, load_object
-from .service import RetrievalService
+from .service import RetrievalService, ServiceError, is_not_found
 from .stdio import claim_stdio
 
 if TYPE_CHECKING:
@@ -41,10 +42,54 @@ SUMMARY_CHARS = 500
 
 _READS_BY_ID = frozenset({"get_logical_document", "get_pages", "get_pages_text"})
 _SUBCALL_KINDS = frozenset({"subcall", "recursive_subcall"})
+_BACKEND = "the retrieval backend"
 
 
 class Rejected(Exception):
     """The run cannot start; the message is safe to show a client."""
+
+
+class BackendError(RuntimeError):
+    """A retriever or LLM call failed; the message is safe to show the agent and a client."""
+
+
+@contextmanager
+def _sanitized(what: str, doc_id: str | None = None) -> Iterator[None]:
+    """Turn an unexpected error into a :class:`BackendError` that names only its type.
+
+    A backend's message can carry hosts, index names or keys: it goes to the
+    server log and never into the agent's REPL. A :class:`ServiceError` is
+    already safe, and a missing ``doc_id`` stays a ``KeyError`` so the agent
+    can catch it.
+    """
+    try:
+        yield
+    except ServiceError:
+        raise
+    except Exception as exc:
+        if doc_id is not None and is_not_found(exc):
+            raise KeyError(doc_id) from None
+        logger.warning("%s failed in rlm_run", what, exc_info=exc)
+        raise BackendError(
+            f"{what} failed ({type(exc).__name__}); details are in the server log"
+        ) from None
+
+
+class SanitizingAdapter:
+    """Wraps the agent's LLM so a failed call reaches the agent as a :class:`BackendError`.
+
+    Any other attribute passes through: ``RLM`` reads ``model`` and similar.
+    """
+
+    def __init__(self, adapter: Any) -> None:
+        self._adapter = adapter
+
+    def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        with _sanitized("the LLM call"):
+            return self._adapter.complete(messages, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._adapter, name)
 
 
 class JsonlWriter:
@@ -67,9 +112,11 @@ class RecordingRetriever:
     Searches go through :meth:`RetrievalService.scoped_hits`, like the
     ``search`` tool. ``get`` and the optional page methods of the wrapped
     retriever return their results without the denied metadata and call
-    ``record`` with their id after they succeed. Any other attribute passes
-    through, and an attribute the wrapped retriever lacks is missing here too:
-    ``RLM`` probes for optional methods with ``getattr``.
+    ``record`` with their id after they succeed. Their errors reach the
+    agent as :class:`BackendError`, or ``KeyError`` for an unknown id. Any
+    other attribute passes through unchanged, and an attribute the wrapped
+    retriever lacks is missing here too: ``RLM`` probes for optional methods
+    with ``getattr``.
     """
 
     def __init__(
@@ -82,20 +129,24 @@ class RecordingRetriever:
     def search(
         self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
-        return self._service.scoped_hits(query, mode="lexical", top_k=top_k, filters=filters)
+        with _sanitized(_BACKEND):
+            return self._service.scoped_hits(query, mode="lexical", top_k=top_k, filters=filters)
 
     def vector_search(
         self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
-        return self._service.scoped_hits(query, mode="semantic", top_k=top_k, filters=filters)
+        with _sanitized(_BACKEND):
+            return self._service.scoped_hits(query, mode="semantic", top_k=top_k, filters=filters)
 
     def hybrid_search(
         self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
-        return self._service.scoped_hits(query, mode="hybrid", top_k=top_k, filters=filters)
+        with _sanitized(_BACKEND):
+            return self._service.scoped_hits(query, mode="hybrid", top_k=top_k, filters=filters)
 
     def get(self, doc_id: str) -> dict[str, Any]:
-        document = self._redacted(self._raw.get(doc_id))
+        with _sanitized(_BACKEND, doc_id):
+            document = self._redacted(self._raw.get(doc_id))
         self._record(doc_id)
         return document
 
@@ -105,7 +156,8 @@ class RecordingRetriever:
             return attribute
 
         def recorded(doc_id: str, *args: Any, **kwargs: Any) -> Any:
-            result = self._redacted(attribute(doc_id, *args, **kwargs))
+            with _sanitized(_BACKEND, doc_id):
+                result = self._redacted(attribute(doc_id, *args, **kwargs))
             self._record(doc_id)
             return result
 
@@ -230,6 +282,10 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
             max_subcalls=config.rlm_max_subcalls,
             max_total_tokens=request["max_total_tokens"],
         ),
+        adapter=SanitizingAdapter(rlm.adapter),
+        subcall_adapter=None
+        if rlm.subcall_adapter is None
+        else SanitizingAdapter(rlm.subcall_adapter),
         cache=None,
         cache_dir=request["cache_dir"],
         monty_limits=replace(
