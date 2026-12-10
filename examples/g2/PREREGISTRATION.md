@@ -65,7 +65,7 @@ The real run uses the Claude API through `--provider anthropic`
 | Effort | `output_config.effort = "medium"`, sent explicitly |
 | `max_tokens` | `max(RLM's cap, 16000)` per call. Thinking tokens count against `max_tokens`, and RLM's caps (4096 root, 1024 subcalls, 800 compaction) would cut replies before any text |
 | Fallbacks | Off: no `fallbacks` parameter, so no other model answers a call. A reply whose `model` is not `claude-opus-5-5` counts as a failed call |
-| Retries | `max_retries=0` on the client: every failed attempt reaches `MeteredAdapter` |
+| Retries | `max_retries=5` on the client, with the SDK's backoff. The SDK retries only transient transport failures (connection errors, 408, 409, 429, 5xx); a retried call that succeeds is a genuine answer from the same model. A call that still fails after the retries reaches `MeteredAdapter` and invalidates the run. Refusals, empty replies and replies from another model are never retried and always count |
 | Credentials | `ANTHROPIC_API_KEY`, or the `ant auth login` profile |
 
 A call **fails** (it raises, and `MeteredAdapter` counts it, so the run is

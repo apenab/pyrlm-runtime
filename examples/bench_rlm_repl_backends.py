@@ -717,6 +717,8 @@ ANTHROPIC_EFFORT = "medium"
 # Thinking is always on and counts against max_tokens: RLM's caps (4096 root,
 # 1024 subcalls, 800 compaction) would cut a reply before any text.
 ANTHROPIC_MAX_TOKENS_FLOOR = 16000
+# One transient 429/529 in ~700 calls must not void a paid run.
+ANTHROPIC_MAX_RETRIES = 5
 
 
 class ProviderUnavailable(Exception):
@@ -730,8 +732,12 @@ class ProviderCallFailed(RuntimeError):
 def anthropic_client() -> Any:
     """The zero-arg client: ANTHROPIC_API_KEY, or the ``ant auth login`` profile.
 
-    ``max_retries=0``: SDK retries are invisible to the harness, so every failed
-    attempt must reach ``MeteredAdapter`` and invalidate the run.
+    ``max_retries=ANTHROPIC_MAX_RETRIES`` with the SDK's backoff: the SDK retries
+    only transient transport failures (connection errors, 408, 409, 429, 5xx).
+    A retried call that succeeds is a genuine answer from the same model. A call
+    that still fails after the retries raises, and ``MeteredAdapter`` counts it.
+    Refusals, empty replies and replies from another model are HTTP 200, so the
+    SDK never retries them; ``AnthropicAdapter`` raises on them and they count.
     """
     try:
         import anthropic
@@ -741,7 +747,7 @@ def anthropic_client() -> Any:
             " dependency. Run with: uv run --with anthropic python"
             " examples/bench_rlm_repl_backends.py g2 ..."
         ) from exc
-    return anthropic.Anthropic(max_retries=0)
+    return anthropic.Anthropic(max_retries=ANTHROPIC_MAX_RETRIES)
 
 
 class AnthropicAdapter:

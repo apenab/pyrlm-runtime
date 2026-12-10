@@ -520,3 +520,14 @@ def test_smoke_query_refuses_an_output_file(bench, tmp_path):
     argv = ["--provider", "anthropic", "--model", "m", "--smoke-query", "x", "--out", str(out)]
     assert bench.run_g2_cli(argv) == bench.EXIT_REFUSED
     assert not out.exists()
+
+
+def test_anthropic_client_retries_transient_failures_only_in_the_sdk(bench, monkeypatch):
+    from types import ModuleType
+
+    seen = {}
+    fake = ModuleType("anthropic")
+    fake.Anthropic = lambda **kwargs: seen.update(kwargs) or object()
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    bench.anthropic_client()
+    assert seen == {"max_retries": 5}
