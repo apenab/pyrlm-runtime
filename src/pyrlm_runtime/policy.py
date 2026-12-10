@@ -156,6 +156,48 @@ class Policy:
             self.subcall_tokens = new_subcall_tokens
             self.total_tokens = new_total_tokens
 
+    def record_tokens(self, tokens: int) -> bool:
+        """Record tokens already spent by a completed call, even on overflow.
+
+        Returns ``True`` when ``max_total_tokens`` is now exceeded.
+        """
+        with self._lock:
+            if tokens > 0:
+                self.total_tokens += tokens
+            return self.max_total_tokens is not None and self.total_tokens > self.max_total_tokens
+
+    def record_subcall_tokens(self, tokens: int, *, reserved_tokens: int = 0) -> tuple[bool, bool]:
+        """Record subcall tokens already spent, releasing any reservation.
+
+        Unlike ``add_subcall_tokens`` and ``finalize_subcall_tokens``, this
+        method always updates ``subcall_tokens`` and ``total_tokens`` so spent
+        tokens are never lost when a budget is exceeded.
+
+        Returns ``(subcall_exceeded, total_exceeded)``.
+        """
+        with self._lock:
+            if reserved_tokens < 0 or tokens < 0:
+                raise ValueError("token counts must be non-negative")
+            if reserved_tokens > 0:
+                if reserved_tokens > self._reserved_subcall_tokens:
+                    raise ValueError("reserved subcall token budget underflow")
+                if reserved_tokens > self._reserved_total_tokens:
+                    raise ValueError("reserved total token budget underflow")
+                self._reserved_subcall_tokens -= reserved_tokens
+                self._reserved_total_tokens -= reserved_tokens
+            if tokens > 0:
+                self.subcall_tokens += tokens
+                self.total_tokens += tokens
+            subcall_exceeded = (
+                self.max_subcall_tokens is not None
+                and self.subcall_tokens + self._reserved_subcall_tokens > self.max_subcall_tokens
+            )
+            total_exceeded = (
+                self.max_total_tokens is not None
+                and self.total_tokens + self._reserved_total_tokens > self.max_total_tokens
+            )
+            return subcall_exceeded, total_exceeded
+
 
 def estimate_tokens(text: str) -> int:
     if not text:
