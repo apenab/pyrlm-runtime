@@ -197,6 +197,72 @@ class TestLLMConfig:
             build_adapter(ServerConfig(adapter_factory="_mcp_fakes:make_not_a_retriever"))
 
 
+class TestRunConfig:
+    def test_rlm_run_is_off_by_default_and_monty_only(self):
+        config = ServerConfig()
+
+        assert config.rlm_run_enabled is False
+        assert config.repl_backend == "monty"
+        assert config.allow_unsafe_python_repl is False
+
+    def test_parses_rlm_run_settings(self):
+        config = ServerConfig.from_env(
+            {
+                P + "RLM_RUN": "1",
+                P + "RLM_FACTORY": "_run_fakes:make_rlm",
+                P + "RLM_MAX_STEPS": "4",
+                P + "RLM_MAX_SUBCALLS": "9",
+                P + "RLM_MAX_TOTAL_TOKENS": "1000",
+                P + "RLM_PARALLEL_SUBCALLS": "true",
+                P + "RLM_TIMEOUT_S": "30",
+                P + "RLM_SYNC_WAIT_S": "0.5",
+                P + "RLM_STATUS_MAX_WAIT_S": "5",
+                P + "RUN_LEASE_S": "10",
+                P + "RUN_TTL_S": "20",
+                P + "RLM_CELL_TIMEOUT_S": "3",
+                P + "MAX_CONTEXT_CHARS": "100",
+                P + "MAX_CONCURRENT_RUNS": "1",
+            }
+        )
+
+        assert config.rlm_run_enabled is True
+        assert config.rlm_factory == "_run_fakes:make_rlm"
+        assert config.rlm_max_steps == 4
+        assert config.rlm_max_subcalls == 9
+        assert config.rlm_max_total_tokens == 1000
+        assert config.rlm_parallel_subcalls is True
+        assert config.rlm_timeout_s == 30
+        assert config.rlm_sync_wait_s == 0.5
+        assert config.rlm_status_max_wait_s == 5
+        assert config.run_lease_s == 10
+        assert config.run_ttl_s == 20
+        assert config.rlm_cell_timeout_s == 3
+        assert config.max_context_chars == 100
+        assert config.max_concurrent_runs == 1
+
+    def test_python_backend_needs_the_unsafe_flag(self):
+        with pytest.raises(ConfigError, match="ALLOW_UNSAFE_PYTHON_REPL"):
+            ServerConfig.from_env({P + "REPL_BACKEND": "python"})
+
+        config = ServerConfig.from_env(
+            {P + "REPL_BACKEND": "python", P + "ALLOW_UNSAFE_PYTHON_REPL": "1"}
+        )
+        assert config.repl_backend == "python"
+
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {P + "RLM_FACTORY": "_run_fakes:make_rlm"},
+            {P + "RLM_RUN": "1", P + "REPL_BACKEND": "wasm"},
+            {P + "RLM_RUN": "1", P + "RLM_TIMEOUT_S": "0"},
+            {P + "RLM_RUN": "1", P + "MAX_CONCURRENT_RUNS": "0"},
+        ],
+    )
+    def test_invalid_run_settings_raise_config_error(self, env):
+        with pytest.raises(ConfigError):
+            ServerConfig.from_env(env)
+
+
 class TestSecrets:
     ENV = {
         P + "BEARER_TOKEN": "tok-SECRET",
