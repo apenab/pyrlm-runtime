@@ -321,6 +321,18 @@ class TestRunLifecycle:
         assert _payload(result)["status"] == "cancelled"
         assert "lease expired" in _payload(result)["error"]
 
+    async def test_a_waiting_status_call_keeps_the_lease(self, scenario):
+        scenario("block")
+        async with _client(rlm_sync_wait_s=0, run_lease_s=0.4, rlm_status_max_wait_s=1.5) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            started = time.monotonic()
+            result = await client.call_tool("rlm_run_status", {"run_id": run_id, "wait_s": 5})
+            waited = time.monotonic() - started
+            await client.call_tool("rlm_run_cancel", {"run_id": run_id})
+
+        assert _payload(result)["status"] == "running"
+        assert waited >= 1.4
+
     async def test_cancelled_handler_kills_the_worker_whose_id_never_left(self, scenario, marker):
         scenario("block")
         async with _client(rlm_sync_wait_s=DEADLINE_S) as client:
