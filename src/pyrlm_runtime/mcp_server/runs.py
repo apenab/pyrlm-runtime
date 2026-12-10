@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
@@ -25,7 +26,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, get_args
 
@@ -52,6 +53,11 @@ MAX_TRACE_STEPS = 50
 
 MAX_DOCUMENTS_READ = 50
 """Distinct document ids kept per run, in first-read order."""
+
+_POLL_S = 0.2
+"""How often the reader checks whether a silent worker has exited."""
+
+_CHUNK_BYTES = 65_536
 
 WORKER_ARGV = (sys.executable, "-m", "pyrlm_runtime.mcp_server._run_worker")
 
@@ -271,13 +277,14 @@ class RunRegistry:
             with contextlib.suppress(OSError):
                 proc.stdin.write(request)
                 proc.stdin.flush()
-            for line in proc.stdout:
+            for line in _read_lines(proc):
                 try:
                     event = json.loads(line)
                     kind = event["event"]
                     if kind == "result":
                         result = event
-                    elif kind == "error":
+                        break
+                    if kind == "error":
                         error = str(event["message"])
                     else:
                         with self._cond:
@@ -285,6 +292,8 @@ class RunRegistry:
                 except Exception:
                     logger.warning("rlm_run worker wrote an unreadable line", exc_info=True)
         finally:
+            # The result is in, or the worker is gone: nothing else in its group may live on.
+            _kill_group(proc)
             proc.wait()
             with contextlib.suppress(OSError):
                 proc.stdin.close()
@@ -294,18 +303,10 @@ class RunRegistry:
 
     def _finish(self, run: _Run, result: dict[str, Any] | None, error: str | None) -> None:
         with self._cond:
-            finish_reason = None if result is None else result.get("finish_reason")
-            if result is not None and finish_reason in _FINISH_REASONS:
-                run.status = finish_reason
+            run.status, run.error = _final_state(result, run.kill, error, run.proc.returncode)
+            if result is not None and run.status == result.get("finish_reason"):
                 run.answer = result.get("answer")
                 run.tokens_used = int(result.get("tokens_used") or run.tokens_used)
-            elif run.kill is not None:
-                run.status, run.error = run.kill
-            elif error is not None:
-                run.status, run.error = "failed", error
-            else:
-                run.status = "failed"
-                run.error = f"the run worker exited unexpectedly (exit code {run.proc.returncode})"
             run.finished_at = time.monotonic()
             self._live -= 1
             waiters, run.waiters = run.waiters, []
@@ -357,6 +358,56 @@ class RunRegistry:
             )
             return math.inf
         return min(timeout_at, lease_at)
+
+
+def _final_state(
+    result: dict[str, Any] | None,
+    kill: tuple[RunStatus, str] | None,
+    error: str | None,
+    returncode: int | None,
+) -> tuple[RunStatus, str | None]:
+    """Status and error of a finished run.
+
+    A valid result wins, so a run that answered just before a kill keeps its
+    answer; then the reason for a kill; then the worker's own error; then its
+    exit code.
+    """
+    finish_reason = None if result is None else result.get("finish_reason")
+    if finish_reason in _FINISH_REASONS:
+        return finish_reason, None
+    if kill is not None:
+        return kill
+    if error is not None:
+        return "failed", error
+    return "failed", f"the run worker exited unexpectedly (exit code {returncode})"
+
+
+def _read_lines(proc: subprocess.Popen[bytes]) -> Iterator[bytes]:
+    """Yield each line the worker writes, until its stdout closes or it exits.
+
+    Polls the raw descriptor instead of iterating the pipe: a child that left
+    the worker's group can hold the pipe open after the worker is gone.
+    """
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    pending = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            if not selector.select(_POLL_S):
+                if proc.poll() is not None:
+                    return
+                continue
+            chunk = os.read(fd, _CHUNK_BYTES)
+            if not chunk:
+                return
+            start = 0
+            while (end := chunk.find(b"\n", start)) >= 0:
+                pending += chunk[start:end]
+                yield bytes(pending)
+                pending.clear()
+                start = end + 1
+            pending += chunk[start:]
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:

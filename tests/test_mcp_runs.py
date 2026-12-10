@@ -593,3 +593,18 @@ class TestWorkerProtocol:
 
         assert (snapshot.status, snapshot.answer) == ("completed", "a")
         assert not _alive(pid)
+
+
+def test_final_state_prefers_a_result_then_a_kill_then_an_error():
+    from pyrlm_runtime.mcp_server.runs import _final_state
+
+    kill = ("cancelled", "cancelled by the client")
+    answered = {"finish_reason": "completed", "answer": "a"}
+
+    assert _final_state(answered, kill, "boom", -9) == ("completed", None)
+    assert _final_state({"finish_reason": "bogus"}, kill, "boom", -9) == kill
+    assert _final_state(None, None, "boom", 1) == ("failed", "boom")
+    assert _final_state(None, None, None, 7) == (
+        "failed",
+        "the run worker exited unexpectedly (exit code 7)",
+    )
