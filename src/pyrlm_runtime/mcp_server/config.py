@@ -128,6 +128,7 @@ class ServerConfig(BaseModel):
     run_lease_s: float = Field(default=60.0, gt=0)
     run_ttl_s: float = Field(default=600.0, gt=0)
     rlm_cell_timeout_s: float = Field(default=120.0, gt=0)
+    max_query_chars: int = Field(default=10_000, ge=1)
     max_context_chars: int = Field(default=200_000, ge=1)
     max_concurrent_runs: int = Field(default=2, ge=1)
     repl_backend: ReplBackend = "monty"
@@ -231,6 +232,7 @@ class ServerConfig(BaseModel):
             run_lease_s="RUN_LEASE_S",
             run_ttl_s="RUN_TTL_S",
             rlm_cell_timeout_s="RLM_CELL_TIMEOUT_S",
+            max_query_chars="MAX_QUERY_CHARS",
             max_context_chars="MAX_CONTEXT_CHARS",
             max_concurrent_runs="MAX_CONCURRENT_RUNS",
             repl_backend="REPL_BACKEND",

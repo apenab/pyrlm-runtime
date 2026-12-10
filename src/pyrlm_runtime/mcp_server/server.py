@@ -366,6 +366,10 @@ def _run_handlers(
         with _tool_call("rlm_run"):
             if not query.strip():
                 raise InvalidRequest("query must not be empty")
+            if len(query) > config.max_query_chars:
+                raise InvalidRequest(
+                    f"query has {len(query)} characters; the limit is {config.max_query_chars}"
+                )
             if context is not None and len(context) > config.max_context_chars:
                 raise InvalidRequest(
                     f"context has {len(context)} characters; the limit is "
