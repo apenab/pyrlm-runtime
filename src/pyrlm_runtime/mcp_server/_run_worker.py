@@ -126,8 +126,8 @@ class RecordingRetriever:
     the server's ``max_pages`` (:meth:`RetrievalService.page_args`), and
     ``get_logical_document`` and ``list_logical_doc_ids`` their own size
     caps. Errors of every method reach the agent as :class:`BackendError`, or
-    ``KeyError`` for an unknown id. An attribute the wrapped retriever lacks is missing here too: ``RLM``
-    probes for optional methods with ``getattr``.
+    ``KeyError`` for an unknown id. An attribute the wrapped retriever lacks
+    is missing here too: ``RLM`` probes for optional methods with ``getattr``.
     """
 
     def __init__(

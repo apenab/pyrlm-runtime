@@ -11,6 +11,7 @@ run's final state; the reaper thread, :meth:`RunRegistry.cancel` and
 
 from __future__ import annotations
 
+import array
 import atexit
 import contextlib
 import json
@@ -18,6 +19,7 @@ import logging
 import math
 import os
 import secrets
+import select
 import selectors
 import shutil
 import signal
@@ -69,6 +71,9 @@ _WAIT_POLL_S = 0.05
 
 _CHUNK_BYTES = 65_536
 
+_SHUTDOWN_WAIT_S = 5.0
+"""How long :meth:`RunRegistry.shutdown` waits for the killed workers to be reaped."""
+
 WORKER_ARGV = (sys.executable, "-m", "pyrlm_runtime.mcp_server._run_worker")
 
 _FINISH_REASONS = frozenset(get_args(FinishReason))
@@ -86,6 +91,8 @@ class _Run:
     last_seen: float
     status: RunStatus = "running"
     kill: tuple[RunStatus, str] | None = None
+    exited: bool = False
+    """The reader has sent the group its last signal and reaps the worker: no one may signal it."""
     answer: str | None = None
     error: str | None = None
     root_steps: int = 0
@@ -264,16 +271,24 @@ class RunRegistry:
             self._kill(self._find(run_id), "cancelled", reason)
 
     def shutdown(self) -> None:
-        """Kill every running worker and remove its cache directory. Idempotent."""
+        """Kill every running worker and remove its cache directory. Idempotent.
+
+        Waits up to ``_SHUTDOWN_WAIT_S`` for each reader thread to reap its
+        worker; only that thread reaps, so no signal can reach a reused pid.
+        """
         with self._cond:
             self._closed = True
             running = [run for run in self._runs.values() if run.status == "running"]
             for run in running:
                 self._kill(run, "cancelled", "the server shut down")
             self._cond.notify_all()
+            deadline = time.monotonic() + _SHUTDOWN_WAIT_S
+            while any(run.status == "running" for run in running):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._cond.wait(left)
         for run in running:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                run.proc.wait(timeout=5)
             shutil.rmtree(run.cache_dir, ignore_errors=True)
 
     def _find(self, run_id: str) -> _Run:
@@ -284,7 +299,7 @@ class RunRegistry:
 
     def _kill(self, run: _Run, status: RunStatus, message: str) -> None:
         # Lock held. The reader thread turns the kill into the final status.
-        if run.status != "running" or run.kill is not None:
+        if run.status != "running" or run.kill is not None or run.exited:
             return
         run.kill = (status, message)
         _kill_group(run.proc)
@@ -324,8 +339,12 @@ class RunRegistry:
                     f"the run worker wrote a line longer than {self._max_line_bytes} bytes",
                 )
         finally:
-            # The result is in, or the worker is gone: nothing else in its group may live on.
-            _kill_group(proc)
+            # The result is in, or the worker has exited: nothing else in its group
+            # may live on. The worker is not reaped yet, so its pid still names
+            # this group; once it is, nobody may signal the group again.
+            with self._cond:
+                run.exited = True
+                _kill_group(proc)
             proc.wait()
             with contextlib.suppress(OSError):
                 proc.stdin.close()
@@ -341,7 +360,7 @@ class RunRegistry:
                 run.tokens_used = int(result.get("tokens_used") or run.tokens_used)
             run.finished_at = time.monotonic()
             self._live -= 1
-            self._cond.notify()
+            self._cond.notify_all()
         logger.info(
             "rlm_run status=%s root_steps=%d tokens=%d elapsed_s=%.1f",
             run.status,
@@ -421,8 +440,11 @@ class _LineTooLong(Exception):
 def _read_lines(proc: subprocess.Popen[bytes], max_bytes: int) -> Iterator[bytes]:
     """Yield each line the worker writes, until its stdout closes or it exits.
 
-    Polls the raw descriptor instead of iterating the pipe: a child that left
-    the worker's group can hold the pipe open after the worker is gone.
+    A child that left the worker's group can hold the pipe open, and write to
+    it, after the worker is gone. So before each read this checks, without
+    reaping, whether the worker has exited; once it has, it reads only the
+    bytes already in the pipe, which hold everything the worker wrote (it
+    cannot exit while blocked on a full pipe), and stops.
 
     Raises:
         _LineTooLong: a line, complete or not, passed ``max_bytes``.
@@ -430,27 +452,89 @@ def _read_lines(proc: subprocess.Popen[bytes], max_bytes: int) -> Iterator[bytes
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     pending = bytearray()
-    with selectors.DefaultSelector() as selector:
+    with _ExitProbe(proc.pid) as probe, selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
         while True:
-            if not selector.select(_POLL_S):
-                if proc.poll() is not None:
-                    return
+            ready = selector.select(_POLL_S)
+            if probe.exited():
+                yield from _lines(pending, _buffered(fd), max_bytes)
+                return
+            if not ready:
                 continue
             chunk = os.read(fd, _CHUNK_BYTES)
             if not chunk:
                 return
-            start = 0
-            while (end := chunk.find(b"\n", start)) >= 0:
-                pending += chunk[start:end]
-                if len(pending) > max_bytes:
-                    raise _LineTooLong
-                yield bytes(pending)
-                pending.clear()
-                start = end + 1
-            pending += chunk[start:]
-            if len(pending) > max_bytes:
-                raise _LineTooLong
+            yield from _lines(pending, chunk, max_bytes)
+
+
+def _lines(pending: bytearray, chunk: bytes, max_bytes: int) -> Iterator[bytes]:
+    """Yield the lines ``chunk`` completes; keep its unfinished end in ``pending``."""
+    start = 0
+    while (end := chunk.find(b"\n", start)) >= 0:
+        pending += chunk[start:end]
+        if len(pending) > max_bytes:
+            raise _LineTooLong
+        yield bytes(pending)
+        pending.clear()
+        start = end + 1
+    pending += chunk[start:]
+    if len(pending) > max_bytes:
+        raise _LineTooLong
+
+
+def _buffered(fd: int) -> bytes:
+    """The bytes in the pipe ``fd`` right now, and none written after."""
+    # POSIX only, like the rest of rlm_run; imported here so the module loads anywhere.
+    import fcntl
+    import termios
+
+    size = array.array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, size)
+    data = bytearray()
+    while len(data) < size[0] and (chunk := os.read(fd, size[0] - len(data))):
+        data += chunk
+    return bytes(data)
+
+
+class _ExitProbe:
+    """Tells whether a child has exited without reaping it, so its pid stays reserved.
+
+    Linux has ``waitid`` with ``WNOWAIT``. macOS lacks ``waitid``; there a
+    kqueue watches for the exit, and a registration refused with ``ESRCH``
+    means the child had already exited (it is an unreaped zombie: the caller
+    is its only reaper).
+    """
+
+    def __init__(self, pid: int) -> None:
+        self._pid = pid
+        self._exited = False
+        self._kqueue: Any = None
+        if not hasattr(os, "waitid"):
+            self._kqueue = select.kqueue()
+            watch = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+            try:
+                self._kqueue.control([watch], 0, 0)
+            except ProcessLookupError:
+                self._exited = True
+
+    def exited(self) -> bool:
+        if not self._exited:
+            if self._kqueue is not None:
+                self._exited = bool(self._kqueue.control(None, 1, 0))
+            else:
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                try:
+                    self._exited = os.waitid(os.P_PID, self._pid, flags) is not None
+                except ChildProcessError:
+                    self._exited = True
+        return self._exited
+
+    def __enter__(self) -> _ExitProbe:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._kqueue is not None:
+            self._kqueue.close()
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
