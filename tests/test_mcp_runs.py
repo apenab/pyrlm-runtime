@@ -470,6 +470,19 @@ class TestWorkerRules:
         assert _payload(result)["status"] == "failed"
         assert _payload(result)["error"] == "rlm_factory did not return an RLM"
 
+    async def test_a_failed_model_call_fails_the_run_with_a_safe_message(
+        self, scenario, monkeypatch
+    ):
+        scenario("script")
+        monkeypatch.setenv(REPLIES, json.dumps([RAISE]))
+        async with _client() as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert _payload(result)["status"] == "failed"
+        assert _payload(result)["error"] == (
+            "the LLM call failed (RuntimeError); details are in the server log"
+        )
+
     async def test_server_cell_timeout_overrides_the_factory_limits(self, scenario):
         scenario("nap")
         async with _client(rlm_factory="_run_fakes:make_rlm", rlm_cell_timeout_s=0.2) as client:
@@ -665,6 +678,15 @@ class TestWorkerProtocol:
 
         assert (snapshot.status, snapshot.answer) == ("completed", "a")
         assert not _alive(pid)
+
+    def test_a_result_with_an_unknown_finish_reason_is_ignored(self, stand_in):
+        registry, run_id, _ = stand_in("bad_result")
+
+        snapshot = self._settled(registry, run_id)
+
+        assert snapshot.status == "failed"
+        assert snapshot.error == "the run worker exited unexpectedly (exit code 0)"
+        assert snapshot.answer is None
 
     def test_a_line_longer_than_the_limit_fails_the_run(self, stand_in):
         registry, run_id, pid = stand_in("long_line", max_response_chars=100)

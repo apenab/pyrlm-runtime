@@ -5,6 +5,8 @@ reads the request line, then:
 
 - ``result_then_hang``: writes a ``completed`` result and never exits; it
   ignores SIGTERM and a non-daemon thread keeps it alive.
+- ``bad_result``: writes a result with an unknown ``finish_reason`` and
+  exits 0.
 - ``long_line``: writes one megabyte of a result line, never ends the line,
   and sleeps.
 """
@@ -29,6 +31,9 @@ def main() -> None:
         out.write(b'{"event": "result", "finish_reason": "completed", "answer": "a"}\n')
         out.flush()
         threading.Thread(target=time.sleep, args=(600,)).start()
+    elif mode == "bad_result":
+        out.write(b'{"event": "result", "finish_reason": "bogus", "answer": "a"}\n')
+        out.flush()
     elif mode == "long_line":
         out.write(b'{"event": "result", "finish_reason": "completed", "answer": "')
         out.write(b"x" * 1_000_000)
