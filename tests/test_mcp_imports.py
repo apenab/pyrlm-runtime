@@ -36,7 +36,7 @@ def test_missing_mcp_extra_gives_the_install_command():
     assert 'pip install "pyrlm-runtime[mcp]"' in result.stdout
 
 
-@pytest.mark.parametrize("module", ["service.py", "deep_search.py"])
+@pytest.mark.parametrize("module", ["service.py", "deep_search.py", "runs.py", "_run_worker.py"])
 def test_service_modules_do_not_import_mcp(module):
     package = Path(importlib.util.find_spec("pyrlm_runtime").origin).parent
     tree = ast.parse((package / "mcp_server" / module).read_text())

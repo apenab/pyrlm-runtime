@@ -1,0 +1,395 @@
+"""The rlm_run tools against real worker subprocesses (scenarios in ``_run_fakes``)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("mcp")
+
+import anyio  # noqa: E402
+from _mcp_fakes import PagedRetriever  # noqa: E402
+from _run_fakes import MARKER, SCENARIO  # noqa: E402
+from mcp import Client  # noqa: E402
+
+from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
+from pyrlm_runtime.mcp_server import ConfigError, ServerConfig, build_server  # noqa: E402
+from pyrlm_runtime.mcp_server.runs import WORKER_ARGV  # noqa: E402
+
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.skipif(not MONTY_AVAILABLE, reason="pydantic-monty not installed"),
+]
+
+RUN_CONFIG = {
+    "rlm_run_enabled": True,
+    "adapter_factory": "_run_fakes:make_adapter",
+    "retriever_factory": "_run_fakes:make_retriever",
+}
+DEADLINE_S = 15.0
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def marker(tmp_path, monkeypatch) -> Path:
+    path = tmp_path / "worker.pid"
+    monkeypatch.setenv(MARKER, str(path))
+    return path
+
+
+@pytest.fixture
+def scenario(monkeypatch):
+    def choose(name: str) -> None:
+        monkeypatch.setenv(SCENARIO, name)
+
+    return choose
+
+
+def _client(retriever=None, **overrides) -> Client:
+    config = ServerConfig(**{**RUN_CONFIG, **overrides})
+    return Client(build_server(retriever=retriever, config=config))
+
+
+def _payload(result) -> dict:
+    assert json.loads(result.content[0].text) == result.structured_content
+    return result.structured_content
+
+
+def _error_text(result) -> str:
+    assert result.is_error is True
+    return result.content[0].text
+
+
+def _worker_pid(marker: Path) -> int | None:
+    text = marker.read_text() if marker.exists() else ""
+    return int(text) if text else None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _until(predicate, what: str) -> None:
+    deadline = time.monotonic() + DEADLINE_S
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting until {what}")
+        await anyio.sleep(0.02)
+
+
+async def _worker_blocked(marker: Path) -> int:
+    await _until(lambda: _worker_pid(marker) is not None, "the worker calls the model")
+    pid = _worker_pid(marker)
+    assert pid is not None
+    return pid
+
+
+class TestCapabilities:
+    async def test_rlm_tools_join_the_retrieval_tools_with_their_annotations(self):
+        async with _client(PagedRetriever()) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            instructions = client.instructions
+
+        assert sorted(tools) == [
+            "get_document",
+            "get_pages",
+            "rlm_run",
+            "rlm_run_cancel",
+            "rlm_run_status",
+            "search",
+        ]
+        hints = {
+            name: (
+                tools[name].annotations.read_only_hint,
+                tools[name].annotations.idempotent_hint,
+                tools[name].annotations.open_world_hint,
+            )
+            for name in ("rlm_run", "rlm_run_status", "rlm_run_cancel")
+        }
+        assert hints == {
+            "rlm_run": (False, False, False),
+            "rlm_run_status": (True, True, False),
+            "rlm_run_cancel": (False, True, False),
+        }
+        for name in hints:
+            assert "next_action" in tools[name].output_schema["properties"]
+        assert "rlm_run" in instructions
+
+    async def test_llm_only_server_publishes_only_the_rlm_tools(self):
+        async with _client(retriever_factory=None) as client:
+            tools = sorted(tool.name for tool in (await client.list_tools()).tools)
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert tools == ["rlm_run", "rlm_run_cancel", "rlm_run_status"]
+        assert "context is required" in _error_text(result)
+
+    async def test_rlm_factory_alone_publishes_the_rlm_tools(self):
+        async with _client(
+            adapter_factory=None, retriever_factory=None, rlm_factory="_run_fakes:make_rlm"
+        ) as client:
+            tools = sorted(tool.name for tool in (await client.list_tools()).tools)
+
+        assert tools == ["rlm_run", "rlm_run_cancel", "rlm_run_status"]
+
+    def test_disabled_by_default(self):
+        config = ServerConfig(**{**RUN_CONFIG, "rlm_run_enabled": False})
+
+        with pytest.raises(ConfigError, match="nothing to publish"):
+            build_server(retriever=None, config=config)
+
+    def test_live_retriever_the_worker_cannot_rebuild_is_refused(self):
+        config = ServerConfig(rlm_run_enabled=True, adapter_factory="_run_fakes:make_adapter")
+
+        with pytest.raises(ConfigError, match="cannot rebuild the retriever"):
+            build_server(retriever=PagedRetriever(), config=config)
+
+    def test_llm_the_worker_cannot_build_is_refused(self):
+        config = ServerConfig(rlm_run_enabled=True, retriever_factory="_run_fakes:make_retriever")
+
+        with pytest.raises(ConfigError, match="needs an LLM"):
+            build_server(retriever=None, config=config)
+
+    def test_python_backend_logs_a_warning(self, caplog):
+        config = ServerConfig(**RUN_CONFIG, repl_backend="python", allow_unsafe_python_repl=True)
+
+        with caplog.at_level(logging.WARNING, logger="pyrlm_runtime.mcp_server"):
+            build_server(retriever=None, config=config)
+
+        assert "exec()" in caplog.text
+
+
+class TestRequestValidation:
+    @pytest.mark.parametrize(
+        "arguments, message",
+        [
+            ({"query": "  "}, "query must not be empty"),
+            ({"query": "q", "context": "123456"}, "the limit is 5"),
+        ],
+    )
+    async def test_rejected_before_any_worker_starts(self, marker, arguments, message):
+        async with _client(max_context_chars=5) as client:
+            result = await client.call_tool("rlm_run", arguments)
+
+        assert message in _error_text(result)
+        assert not marker.exists()
+
+
+class TestRunLifecycle:
+    async def test_quick_run_answers_in_the_first_call(self):
+        async with _client(rlm_max_steps=5) as client:
+            result = await client.call_tool("rlm_run", {"query": "q", "max_steps": 50})
+
+        payload = _payload(result)
+        assert result.is_error is False
+        assert payload["status"] == "completed"
+        assert payload["answer"] == "alpha"
+        assert payload["documents_read"] == ["a-p1"]
+        assert payload["next_action"] is None
+        assert payload["error"] is None
+        assert payload["trace"] is None
+        progress = payload["progress"]
+        assert (progress["root_steps"], progress["max_steps"], progress["subcalls"]) == (2, 5, 0)
+        assert progress["tokens_used"] == 30
+
+    async def test_slow_run_hands_out_a_run_id_and_the_long_poll_returns_at_completion(
+        self, scenario
+    ):
+        scenario("slow_answer")
+        async with _client(rlm_sync_wait_s=0, rlm_status_max_wait_s=20) as client:
+            first = _payload(await client.call_tool("rlm_run", {"query": "q"}))
+            started = time.monotonic()
+            result = await client.call_tool(
+                "rlm_run_status", {"run_id": first["run_id"], "wait_s": 20, "include_trace": True}
+            )
+            waited = time.monotonic() - started
+
+        assert first["status"] == "running"
+        assert first["answer"] is None
+        assert first["run_id"] in first["next_action"]
+        assert "rlm_run_status" in first["next_action"]
+        final = _payload(result)
+        assert final["status"] == "completed"
+        assert final["answer"] == "alpha"
+        assert final["next_action"] is None
+        assert waited < 10
+        assert [step["kind"] for step in final["trace"]] == ["root_call", "repl_exec", "root_call"]
+        assert all("cache_key" not in step for step in final["trace"])
+
+    async def test_hard_timeout_kills_the_worker(self, scenario):
+        scenario("block")
+        started = time.monotonic()
+        async with _client(rlm_timeout_s=0.5, rlm_sync_wait_s=DEADLINE_S) as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        payload = _payload(result)
+        assert result.is_error is True
+        assert payload["status"] == "timeout"
+        assert "exceeded 0.5 s" in payload["error"]
+        assert time.monotonic() - started < 10
+
+    async def test_cancel_kills_the_worker_and_is_idempotent(self, scenario, marker):
+        scenario("block")
+        async with _client(rlm_sync_wait_s=0) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            pid = await _worker_blocked(marker)
+            first = await client.call_tool("rlm_run_cancel", {"run_id": run_id})
+            second = await client.call_tool("rlm_run_cancel", {"run_id": run_id})
+
+        assert first.is_error is True
+        assert _payload(first)["status"] == "cancelled"
+        assert _payload(first)["error"] == "cancelled by the client"
+        assert not _alive(pid)
+        assert second.is_error is True
+        assert _payload(second) == _payload(first)
+
+    async def test_lease_expires_when_nobody_polls(self, scenario, marker):
+        scenario("block")
+        async with _client(rlm_sync_wait_s=0, run_lease_s=1.5) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            pid = await _worker_blocked(marker)
+            await _until(lambda: not _alive(pid), "the lease kills the worker")
+            result = await client.call_tool("rlm_run_status", {"run_id": run_id, "wait_s": 5})
+
+        assert _payload(result)["status"] == "cancelled"
+        assert "lease expired" in _payload(result)["error"]
+
+    async def test_cancelled_handler_kills_the_worker_whose_id_never_left(self, scenario, marker):
+        scenario("block")
+        async with _client(rlm_sync_wait_s=DEADLINE_S) as client:
+            async with anyio.create_task_group() as group:
+                group.start_soon(client.call_tool, "rlm_run", {"query": "q"})
+                pid = await _worker_blocked(marker)
+                group.cancel_scope.cancel()
+
+            await _until(lambda: not _alive(pid), "the worker is killed")
+
+    async def test_full_slots_answer_server_busy_until_a_run_exits(self, scenario, marker):
+        scenario("block")
+        async with _client(rlm_sync_wait_s=0, max_concurrent_runs=1) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            busy = await client.call_tool("rlm_run", {"query": "q"})
+            await _worker_blocked(marker)
+            await client.call_tool("rlm_run_cancel", {"run_id": run_id})
+            again = await client.call_tool("rlm_run", {"query": "q"})
+            await client.call_tool("rlm_run_cancel", {"run_id": _payload(again)["run_id"]})
+
+        assert "server busy" in _error_text(busy)
+        assert _payload(again)["status"] == "running"
+
+    async def test_worker_that_dies_without_a_result_fails(self, scenario):
+        scenario("die")
+        async with _client() as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert result.is_error is True
+        assert _payload(result)["status"] == "failed"
+        assert _payload(result)["error"] == "the run worker exited unexpectedly (exit code 7)"
+
+    async def test_unknown_and_expired_run_ids_get_the_same_error(self):
+        async with _client(run_ttl_s=0.3) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            unknown = _error_text(await client.call_tool("rlm_run_status", {"run_id": "nope"}))
+            cancel_unknown = _error_text(
+                await client.call_tool("rlm_run_cancel", {"run_id": "nope"})
+            )
+            results = []
+
+            async def poll() -> bool:
+                results.append(
+                    await client.call_tool("rlm_run_status", {"run_id": run_id, "wait_s": 0})
+                )
+                return results[-1].is_error
+
+            deadline = time.monotonic() + DEADLINE_S
+            while not await poll():
+                assert time.monotonic() < deadline, "the finished run was never forgotten"
+                await anyio.sleep(0.05)
+
+        assert unknown.endswith(": run not found or expired")
+        assert cancel_unknown.endswith(": run not found or expired")
+        assert _error_text(results[-1]) == unknown
+        assert results[0].is_error is False
+
+
+class TestWorkerRules:
+    async def test_python_backend_from_a_factory_is_refused(self):
+        async with _client(rlm_factory="_run_fakes:make_python_rlm") as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert _payload(result)["status"] == "failed"
+        assert "PYRLM_MCP_ALLOW_UNSAFE_PYTHON_REPL" in _payload(result)["error"]
+
+    async def test_factory_returning_something_else_fails_the_run(self):
+        async with _client(rlm_factory="_run_fakes:make_not_an_rlm") as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert _payload(result)["status"] == "failed"
+        assert "not an RLM" in _payload(result)["error"]
+
+    async def test_server_cell_timeout_overrides_the_factory_limits(self, scenario):
+        scenario("nap")
+        async with _client(rlm_factory="_run_fakes:make_rlm", rlm_cell_timeout_s=0.2) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            result = await client.call_tool(
+                "rlm_run_status", {"run_id": run_id, "include_trace": True}
+            )
+
+        payload = _payload(result)
+        assert payload["answer"] == "rested"
+        [cell] = [step for step in payload["trace"] if step["kind"] == "repl_exec"]
+        assert "time limit exceeded" in cell["error"], payload["trace"]
+
+    async def test_worker_prints_never_reach_stdout_or_the_jsonl_channel(self, scenario, capfd):
+        scenario("noisy")
+        async with _client() as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        assert _payload(result)["answer"] == "alpha"
+        captured = capfd.readouterr()
+        assert "forged" not in captured.out
+        assert "forged" in captured.err
+
+
+def test_worker_exits_when_its_parent_closes_stdin(tmp_path, monkeypatch, marker):
+    monkeypatch.setenv(SCENARIO, "block")
+    config = ServerConfig(**RUN_CONFIG)
+    request = {
+        "config": config.model_dump(mode="json"),
+        "query": "q",
+        "context": None,
+        "max_steps": 3,
+        "max_total_tokens": 1000,
+        "cache_dir": str(tmp_path / "cache"),
+        "sys_path": sys.path,
+    }
+    proc = subprocess.Popen(WORKER_ARGV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        proc.stdin.write(json.dumps(request).encode() + b"\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + DEADLINE_S
+        while _worker_pid(marker) is None:
+            assert proc.poll() is None, "the worker exited before calling the model"
+            assert time.monotonic() < deadline, "the worker never called the model"
+            time.sleep(0.02)
+        proc.stdin.close()
+
+        assert proc.wait(timeout=5) != 0
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
