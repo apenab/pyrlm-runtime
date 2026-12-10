@@ -104,6 +104,9 @@ class RunRegistry:
     def __init__(self, config: ServerConfig, *, worker_argv: Sequence[str] | None = None) -> None:
         self._config = config
         self._argv = list(worker_argv or WORKER_ARGV)
+        # A JSON line spends at most 6 bytes per character of the answer (a
+        # \uXXXX escape), plus room for the other fields.
+        self._max_line_bytes = 6 * config.max_response_chars + 65_536
         self._cond = threading.Condition()
         self._runs: dict[str, _Run] = {}
         self._live = 0
@@ -277,7 +280,7 @@ class RunRegistry:
             with contextlib.suppress(OSError):
                 proc.stdin.write(request)
                 proc.stdin.flush()
-            for line in _read_lines(proc):
+            for line in _read_lines(proc, self._max_line_bytes):
                 try:
                     event = json.loads(line)
                     kind = event["event"]
@@ -291,6 +294,13 @@ class RunRegistry:
                             _apply(run, kind, event)
                 except Exception:
                     logger.warning("rlm_run worker wrote an unreadable line", exc_info=True)
+        except _LineTooLong:
+            with self._cond:
+                self._kill(
+                    run,
+                    "failed",
+                    f"the run worker wrote a line longer than {self._max_line_bytes} bytes",
+                )
         finally:
             # The result is in, or the worker is gone: nothing else in its group may live on.
             _kill_group(proc)
@@ -382,11 +392,18 @@ def _final_state(
     return "failed", f"the run worker exited unexpectedly (exit code {returncode})"
 
 
-def _read_lines(proc: subprocess.Popen[bytes]) -> Iterator[bytes]:
+class _LineTooLong(Exception):
+    pass
+
+
+def _read_lines(proc: subprocess.Popen[bytes], max_bytes: int) -> Iterator[bytes]:
     """Yield each line the worker writes, until its stdout closes or it exits.
 
     Polls the raw descriptor instead of iterating the pipe: a child that left
     the worker's group can hold the pipe open after the worker is gone.
+
+    Raises:
+        _LineTooLong: a line, complete or not, passed ``max_bytes``.
     """
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
@@ -404,10 +421,14 @@ def _read_lines(proc: subprocess.Popen[bytes]) -> Iterator[bytes]:
             start = 0
             while (end := chunk.find(b"\n", start)) >= 0:
                 pending += chunk[start:end]
+                if len(pending) > max_bytes:
+                    raise _LineTooLong
                 yield bytes(pending)
                 pending.clear()
                 start = end + 1
             pending += chunk[start:]
+            if len(pending) > max_bytes:
+                raise _LineTooLong
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
