@@ -184,11 +184,15 @@ class TestCapabilities:
 
     async def test_llm_only_server_publishes_only_the_rlm_tools(self):
         async with _client(retriever_factory=None) as client:
-            tools = sorted(tool.name for tool in (await client.list_tools()).tools)
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
             result = await client.call_tool("rlm_run", {"query": "q"})
 
-        assert tools == ["rlm_run", "rlm_run_cancel", "rlm_run_status"]
-        assert "context is required" in _error_text(result)
+        assert sorted(tools) == ["rlm_run", "rlm_run_cancel", "rlm_run_status"]
+        schema = tools["rlm_run"].input_schema
+        assert "context" in schema["required"]
+        assert schema["properties"]["context"]["type"] == "string"
+        assert "no document index" in tools["rlm_run"].description
+        assert "context" in _error_text(result)
 
     async def test_rlm_factory_alone_publishes_the_rlm_tools(self):
         async with _client(
@@ -464,7 +468,7 @@ class TestWorkerRules:
             result = await client.call_tool("rlm_run", {"query": "q"})
 
         assert _payload(result)["status"] == "failed"
-        assert "not an RLM" in _payload(result)["error"]
+        assert _payload(result)["error"] == "rlm_factory did not return an RLM"
 
     async def test_server_cell_timeout_overrides_the_factory_limits(self, scenario):
         scenario("nap")
