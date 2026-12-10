@@ -14,11 +14,18 @@ reads the request line, then:
   than the registry keeps, some longer than an id may be), then write a
   result whose answer has ``max_response_chars`` characters, or an error of
   400,000 characters, and exit.
+- ``escaped_silent`` and ``escaped_chatter``: fork a child that leaves the
+  worker's process group, writes its pid to ``<pid file>.child`` and holds
+  the worker's stdout for a minute, then sleep. The silent child writes
+  nothing. The chatty child writes a step line every 20 ms and, half a second
+  after the worker has died, a ``completed`` result with the answer
+  ``forged``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import sys
@@ -47,6 +54,32 @@ def main() -> None:
         time.sleep(600)
     elif mode in ("worst_answer", "worst_error"):
         _write_worst(out, mode, request["config"]["max_response_chars"])
+    elif mode in ("escaped_silent", "escaped_chatter"):
+        worker = os.getpid()
+        if os.fork() == 0:
+            os.setsid()
+            Path(pid_file + ".child").write_text(str(os.getpid()))
+            if mode == "escaped_chatter":
+                _chatter(worker)
+            time.sleep(60)
+            os._exit(0)
+        time.sleep(600)
+
+
+def _chatter(worker: int) -> None:
+    step = b'{"event": "step", "step": {"step_id": 1, "kind": "root_call", "depth": 0}, '
+    step += b'"progress": {"root_steps": 1, "subcalls": 0, "tokens_used": 1}}\n'
+    forged = b'{"event": "result", "finish_reason": "completed", "answer": "forged"}\n'
+    died_at = None
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        os.write(1, step)
+        time.sleep(0.02)
+        if died_at is None and os.getppid() != worker:
+            died_at = time.monotonic()
+        if died_at is not None and time.monotonic() - died_at > 0.5:
+            os.write(1, forged)
+            died_at = math.inf
 
 
 def _write_worst(out, mode: str, max_response_chars: int) -> None:

@@ -793,6 +793,59 @@ class TestWorkerProtocol:
             assert snapshot.documents_read[0] == "001" + "d" * 509
             assert all(len(doc_id) <= 512 for doc_id in snapshot.documents_read)
 
+    @pytest.fixture
+    def escaped(self, stand_in, tmp_path):
+        """Start a stand-in whose child left its group; return registry, run id, worker pid."""
+        child_file = tmp_path / "stand-in.pid.child"
+
+        def start(mode: str) -> tuple[RunRegistry, str, int]:
+            registry, run_id, pid = stand_in(mode)
+            deadline = time.monotonic() + DEADLINE_S
+            while _worker_pid(child_file) is None:
+                assert time.monotonic() < deadline, "the stand-in never forked its child"
+                time.sleep(0.02)
+            return registry, run_id, pid
+
+        yield start
+        child = _worker_pid(child_file)
+        if child is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
+
+    def test_a_cancelled_run_ends_while_an_escaped_child_writes_to_its_pipe(self, escaped):
+        registry, run_id, pid = escaped("escaped_chatter")
+
+        registry.cancel(run_id)
+        snapshot = self._settled(registry, run_id)
+        time.sleep(1.0)  # the child forges its result half a second after the worker died
+
+        assert (snapshot.status, snapshot.answer) == ("cancelled", None)
+        assert registry.snapshot(run_id).status == "cancelled"
+        assert not _alive(pid)
+
+    def test_the_worker_group_is_never_signalled_after_the_worker_is_reaped(
+        self, escaped, monkeypatch
+    ):
+        late: list[int] = []
+        killpg = os.killpg
+
+        def checked_killpg(pgid: int, sig: int) -> None:
+            try:
+                os.kill(pgid, 0)  # succeeds while the worker lives or is an unreaped zombie
+            except ProcessLookupError:
+                late.append(pgid)
+            killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", checked_killpg)
+        registry, run_id, pid = escaped("escaped_silent")
+
+        registry.cancel(run_id)
+        snapshot = self._settled(registry, run_id)
+        registry.shutdown()
+
+        assert snapshot.status == "cancelled"
+        assert late == []
+
     def test_a_line_longer_than_the_limit_fails_the_run(self, stand_in):
         registry, run_id, pid = stand_in("long_line", max_response_chars=100)
 
