@@ -29,7 +29,13 @@ from typing import TYPE_CHECKING, Any, TextIO
 from pyrlm_runtime import RLM, Context, MontyLimits, Policy, Trace, TraceStep
 
 from .config import ENV_PREFIX, Secrets, ServerConfig, build_adapter, build_retriever, load_object
-from .service import RetrievalService, ServiceError, is_not_found
+from .service import (
+    MAX_LISTED_DOCS,
+    MAX_STITCHED_PAGES,
+    RetrievalService,
+    ServiceError,
+    is_not_found,
+)
 from .stdio import claim_stdio
 
 if TYPE_CHECKING:
@@ -41,6 +47,7 @@ SUMMARY_CHARS = 500
 """Longest ``code``, ``output`` or ``error`` text in a step summary."""
 
 _READS_BY_ID = frozenset({"get_logical_document", "get_pages", "get_pages_text"})
+_PAGE_READS = frozenset({"get_pages", "get_pages_text"})
 _BACKEND = "the retrieval backend"
 _MAX_STEPS_SUMMARY = "[max_steps_summary]"
 """``prompt_summary`` of the answer call ``RLM`` makes after the last root step."""
@@ -114,7 +121,10 @@ class RecordingRetriever:
     ``search`` tool. ``get`` and the optional page methods of the wrapped
     retriever return their results without the denied metadata and call
     ``record`` with their id after they succeed. Any other method, such as
-    ``list_logical_doc_ids``, passes through unscoped. Errors of every method
+    ``list_logical_doc_ids``, passes through unscoped. Page reads get the
+    server's ``max_pages`` (:meth:`RetrievalService.page_args`), and
+    ``get_logical_document`` and ``list_logical_doc_ids`` their own size
+    caps. Errors of every method
     reach the agent as :class:`BackendError`, or ``KeyError`` for an unknown
     id. An attribute the wrapped retriever lacks is missing here too: ``RLM``
     probes for optional methods with ``getattr``.
@@ -158,18 +168,41 @@ class RecordingRetriever:
         if name not in _READS_BY_ID:
 
             def sanitized(*args: Any, **kwargs: Any) -> Any:
+                kwargs = self._bounded(name, kwargs)
                 with _sanitized(_BACKEND):
                     return attribute(*args, **kwargs)
 
             return sanitized
 
         def recorded(doc_id: str, *args: Any, **kwargs: Any) -> Any:
+            kwargs = self._bounded(name, kwargs)
             with _sanitized(_BACKEND, doc_id):
                 result = self._redacted(attribute(doc_id, *args, **kwargs))
             self._record(doc_id)
             return result
 
         return recorded
+
+    def _bounded(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """``kwargs`` of the call to ``name`` with its sizes within the server's limits.
+
+        Raises:
+            InvalidRequest: a page read asks for more pages than the server allows.
+        """
+        if name in _PAGE_READS:
+            return {
+                **kwargs,
+                **self._service.page_args(
+                    pages=kwargs.get("pages"),
+                    radius=kwargs.get("radius", 0),
+                    max_pages=kwargs.get("max_pages"),
+                ),
+            }
+        if name == "get_logical_document":
+            return {**kwargs, "max_pages": _at_most(kwargs.get("max_pages"), MAX_STITCHED_PAGES)}
+        if name == "list_logical_doc_ids":
+            return {**kwargs, "max_docs": _at_most(kwargs.get("max_docs"), MAX_LISTED_DOCS)}
+        return kwargs
 
     def _redacted(self, result: Any) -> Any:
         if isinstance(result, dict):
@@ -223,6 +256,10 @@ class ProgressListener:
                     },
                 }
             )
+
+
+def _at_most(value: int | None, limit: int) -> int:
+    return limit if value is None else max(1, min(value, limit))
 
 
 def summarize_step(step: TraceStep) -> dict[str, Any]:
