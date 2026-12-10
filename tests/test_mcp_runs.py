@@ -362,6 +362,34 @@ class TestRunLifecycle:
         assert _payload(cancelled)["status"] == "cancelled"
         assert _payload(result)["status"] == "completed"
 
+    async def test_a_long_answer_is_cut_to_fit_the_response_cap(self, scenario, monkeypatch):
+        scenario("script")
+        monkeypatch.setenv(REPLIES, json.dumps(["FINAL: " + "x" * 100_000]))
+        async with _client(max_response_chars=2_000) as client:
+            result = await client.call_tool("rlm_run", {"query": "q"})
+
+        payload = _payload(result)
+        assert (payload["status"], payload["truncated"]) == ("completed", True)
+        assert payload["answer"] and set(payload["answer"]) == {"x"}
+        assert len(result.content[0].text) <= 2_000
+
+    async def test_the_oldest_trace_steps_go_first_to_fit_the_response_cap(
+        self, scenario, monkeypatch
+    ):
+        scenario("script")
+        monkeypatch.setenv(REPLIES, json.dumps([_cell('print("y" * 400)')] * 3))
+        async with _client(max_response_chars=2_000) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q"}))["run_id"]
+            result = await client.call_tool(
+                "rlm_run_status", {"run_id": run_id, "include_trace": True}
+            )
+
+        payload = _payload(result)
+        assert (payload["answer"], payload["truncated"]) == ("done", True)
+        assert 0 < len(payload["trace"]) < 7
+        assert payload["trace"][-1]["code"] == "FINAL: done"
+        assert len(result.content[0].text) <= 2_000
+
     async def test_worker_that_dies_without_a_result_fails(self, scenario):
         scenario("die")
         async with _client() as client:
