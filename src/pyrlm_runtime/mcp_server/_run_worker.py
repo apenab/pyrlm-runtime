@@ -252,7 +252,7 @@ def build_rlm(config: ServerConfig) -> RLM:
     if config.rlm_factory is not None:
         rlm = load_object(config.rlm_factory)()
         if not isinstance(rlm, RLM):
-            raise Rejected(f"{config.rlm_factory} returned {type(rlm).__name__}, not an RLM")
+            raise Rejected("rlm_factory did not return an RLM")
     else:
         secrets = Secrets.from_env()
         rlm = RLM(

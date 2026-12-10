@@ -375,8 +375,6 @@ def _run_handlers(
                     f"context has {len(context)} characters; the limit is "
                     f"{config.max_context_chars}"
                 )
-            if context is None and not has_retriever:
-                raise InvalidRequest("context is required: this server has no retriever")
             run_id = registry.start(
                 query=query,
                 context=context,
@@ -409,11 +407,26 @@ def _run_handlers(
             await registry.wait(run_id, _CANCEL_WAIT_S)
             return _run_result(registry.snapshot(run_id))
 
-    return {
+    handlers: dict[str, tuple[Callable[..., Any], str]] = {
         "rlm_run": (rlm_run, prompts.RLM_RUN_DESCRIPTION),
         "rlm_run_status": (rlm_run_status, prompts.RLM_RUN_STATUS_DESCRIPTION),
         "rlm_run_cancel": (rlm_run_cancel, prompts.RLM_RUN_CANCEL_DESCRIPTION),
     }
+    if not has_retriever:
+
+        async def rlm_run_on_context(
+            query: str,
+            context: str,
+            max_steps: int | None = None,
+            max_total_tokens: int | None = None,
+        ) -> Annotated[CallToolResult, RLMRunResponse]:
+            return await rlm_run(query, context, max_steps, max_total_tokens)
+
+        handlers["rlm_run"] = (
+            rlm_run_on_context,
+            f"{prompts.RLM_RUN_DESCRIPTION} {prompts.RLM_RUN_CONTEXT_REQUIRED}",
+        )
+    return handlers
 
 
 _CANCEL_WAIT_S = 10.0

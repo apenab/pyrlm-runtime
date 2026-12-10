@@ -73,6 +73,10 @@ RLM_RUN_DESCRIPTION = (
     "`rlm_run_status(run_id)` until the status is final. Do not call `rlm_run` again for "
     "the same question."
 )
+RLM_RUN_CONTEXT_REQUIRED = (
+    "`context` is required: this server has no document index, so the agent reads only the "
+    "text you pass."
+)
 RLM_RUN_STATUS_DESCRIPTION = (
     "Read the state of an `rlm_run` by its `run_id`. Waits up to `wait_s` seconds for the "
     'run to finish before answering. While `status` is "running", call it again; a run '
