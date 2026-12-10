@@ -34,6 +34,14 @@ G2 GATE (RFC-0001, section 10):
     LLM_API_KEY=... uv run python examples/bench_rlm_repl_backends.py g2 \
         --provider openai_compat --model <model-id> --out g2-results.jsonl
 
+    # The registered real run (Claude API; anthropic is not a dependency)
+    uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
+        --provider anthropic --model claude-opus-5-5 --out g2-results.jsonl
+
+    # One query of your own on both arms, tokens and seconds per arm, no verdict
+    uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
+        --provider anthropic --model claude-opus-5-5 --smoke-query "..."
+
     # Harness check without a model (scripted FakeAdapter)
     uv run python examples/bench_rlm_repl_backends.py g2 --fake
 """

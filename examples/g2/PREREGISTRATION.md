@@ -6,6 +6,8 @@ only. This file fixes the hypothesis, the sample, the classifier and the decisio
 rule **before any run**. Registered on 2026-12-09 and amended the same day
 (validity proofs, run-time input checks, exit codes, classifier note, pinned
 prompt supplement, open question below), all before any run with a real model.
+Amended again on 2026-12-10, before any run with a real model on the registered
+queries, to fix the provider and model of the real run (see "Provider and model").
 
 ## Hypothesis
 
@@ -46,9 +48,34 @@ and aggregate.
 | `Policy` | `max_steps=15`, `max_subcalls=40` |
 | `monty_limits` | `MontyLimits(max_duration_secs=120.0)` (the server's `RLM_CELL_TIMEOUT_S`); ignored by `python` |
 | Cache | Off: a cache that never hits (`NoCache`); any `cache_hit` step invalidates the run |
-| Everything else | `RLM` defaults (conversation history on, no recursion, temperature 0) |
+| Everything else | `RLM` defaults (conversation history on, no recursion, temperature 0; with `--provider anthropic` no temperature is sent, see below) |
 
 The constants live in `examples/bench_rlm_repl_backends.py` (`G2_*`).
+
+## Provider and model (amended 2026-12-10, before any real run)
+
+The real run uses the Claude API through `--provider anthropic`
+(`AnthropicAdapter` in the harness, not in the library):
+
+| Setting | Value |
+|---|---|
+| Model | `claude-opus-5-5`, exact id, no date suffix, both arms |
+| Sampling | `temperature`, `top_p` and `top_k` are never sent: the model rejects them with HTTP 400. The registered "temperature 0" cannot hold for this model; both arms sample the same way |
+| Thinking | Always on in this model; `thinking` is not sent |
+| Effort | `output_config.effort = "medium"`, sent explicitly |
+| `max_tokens` | `max(RLM's cap, 16000)` per call. Thinking tokens count against `max_tokens`, and RLM's caps (4096 root, 1024 subcalls, 800 compaction) would cut replies before any text |
+| Fallbacks | Off: no `fallbacks` parameter, so no other model answers a call. A reply whose `model` is not `claude-opus-5-5` counts as a failed call |
+| Retries | `max_retries=0` on the client: every failed attempt reaches `MeteredAdapter` |
+| Credentials | `ANTHROPIC_API_KEY`, or the `ant auth login` profile |
+
+A call **fails** (it raises, and `MeteredAdapter` counts it, so the run is
+`invalid`) when the reply has `stop_reason == "refusal"`, has no non-empty text
+block (this includes `stop_reason == "max_tokens"` before any text), or comes from
+another model. A provider failure delivered as HTTP 200 is therefore not
+mistaken for an answer.
+
+These are settings of the run, not of the experiment: the hypothesis, the
+sample, the classifier and the decision rule are unchanged.
 
 ## Baseline
 
@@ -137,7 +164,26 @@ LLM_API_KEY=... LLM_BASE_URL=... \
   --out examples/g2/results-<date>-<model-id>.jsonl
 ```
 
-`--provider azure` uses `AzureOpenAIAdapter` and its environment variables. The
+`--provider azure` uses `AzureOpenAIAdapter` and its environment variables.
+The registered real run (2026-12-10 amendment) uses the Claude API. `anthropic`
+is not a project dependency, so add it for the run:
+
+```bash
+uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
+  --provider anthropic --model claude-opus-5-5 \
+  --out examples/g2/results-<date>-claude-opus-5-5.jsonl
+```
+
+Without the package the harness refuses to start (exit 3). To check the real
+provider end to end without touching the registered queries, run one query of
+your own on both arms; it prints tokens and seconds per arm and never a verdict
+(exit 0 when every call succeeded, 2 otherwise; `--out` is refused):
+
+```bash
+uv run --with anthropic python examples/bench_rlm_repl_backends.py g2 \
+  --provider anthropic --model claude-opus-5-5 --smoke-query "<your question>"
+```
+ The
 script prints one line per run, both arms' metrics, the result of (a) and (b) and
 the verdict. Check the harness without a model:
 
