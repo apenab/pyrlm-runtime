@@ -375,3 +375,148 @@ def test_a_clean_real_run_gets_a_verdict(bench, stub_endpoint, tmp_path, capsys)
     *_, completion, verdict_line = report.strip().splitlines()
     assert completion == "COMPLETION: python 54/54 (100.0%), monty 54/54 (100.0%)"
     assert verdict_line == bench.VERDICT_LINES["pass"]
+
+
+# --- --provider anthropic: AnthropicAdapter with a stub client, no network ---
+
+
+class _StubMessages:
+    def __init__(self, reply):
+        self.reply = reply
+        self.requests = []
+
+    def create(self, **request):
+        self.requests.append(request)
+        return self.reply(request)
+
+
+class _StubClient:
+    def __init__(self, reply):
+        self.messages = _StubMessages(reply)
+
+
+def _message(*blocks, stop_reason="end_turn", model="claude-opus-5-5", usage=None):
+    from types import SimpleNamespace
+
+    content = [
+        SimpleNamespace(type=kind, **({"text": text} if kind == "text" else {"thinking": text}))
+        for kind, text in blocks
+    ]
+    usage = usage or {"input_tokens": 9, "output_tokens": 1}
+    return SimpleNamespace(
+        content=content,
+        stop_reason=stop_reason,
+        stop_details=None,
+        model=model,
+        usage=SimpleNamespace(
+            cache_creation_input_tokens=None, cache_read_input_tokens=None, **usage
+        ),
+    )
+
+
+def test_anthropic_request_maps_system_and_sends_no_sampling_parameters(bench):
+    client = _StubClient(lambda _r: _message(("thinking", ""), ("text", "hi")))
+    adapter = bench.AnthropicAdapter("claude-opus-5-5", client)
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "q2"},
+    ]
+    assert adapter.complete(messages, max_tokens=1024, temperature=0.0).text == "hi"
+    (request,) = client.messages.requests
+    assert request == {
+        "model": "claude-opus-5-5",
+        "max_tokens": bench.ANTHROPIC_MAX_TOKENS_FLOOR,
+        "messages": messages[1:],
+        "output_config": {"effort": "medium"},
+        "system": "be brief",
+    }
+    adapter.complete(messages, max_tokens=20000)
+    assert client.messages.requests[-1]["max_tokens"] == 20000
+
+
+def test_anthropic_usage_counts_cached_input_as_prompt(bench):
+    usage = {
+        "input_tokens": 10,
+        "output_tokens": 7,
+    }
+    reply = _message(("text", "ok"), usage=usage)
+    reply.usage.cache_creation_input_tokens = 100
+    reply.usage.cache_read_input_tokens = 1000
+    adapter = bench.AnthropicAdapter("claude-opus-5-5", _StubClient(lambda _r: reply))
+    result = adapter.complete([{"role": "user", "content": "q"}])
+    assert result.usage.to_dict() == {
+        "prompt_tokens": 1110,
+        "completion_tokens": 7,
+        "total_tokens": 1117,
+    }
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _message(("thinking", ""), ("text", "  ")),
+        _message(("text", "I can't help"), stop_reason="refusal"),
+        _message(("thinking", ""), stop_reason="max_tokens"),
+        _message(("text", "ok"), model="claude-opus-4-8"),
+    ],
+    ids=["empty text", "refusal", "max_tokens before any text", "another model"],
+)
+def test_anthropic_unusable_replies_count_as_provider_errors(bench, reply):
+    metered = bench.MeteredAdapter(
+        bench.AnthropicAdapter("claude-opus-5-5", _StubClient(lambda _r: reply))
+    )
+    with pytest.raises(bench.ProviderCallFailed):
+        metered.complete([{"role": "user", "content": "q"}], max_tokens=512)
+    assert metered.failures == 1
+
+
+def test_anthropic_without_the_package_is_refused_before_any_call(
+    bench, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # import raises ImportError
+    out = tmp_path / "r.jsonl"
+    argv = ["--provider", "anthropic", "--model", "claude-opus-5-5", "--out", str(out)]
+    assert bench.run_g2_cli(argv) == bench.EXIT_REFUSED
+    assert not out.exists()
+    captured = capsys.readouterr()
+    assert "uv run --with anthropic" in captured.err
+    assert captured.out == ""
+
+
+def _rlm_reply(request):
+    from pyrlm_runtime.prompts import SUBCALL_SYSTEM_PROMPT
+
+    if request.get("system", "").startswith(SUBCALL_SYSTEM_PROMPT[:40]):
+        return _message(("text", "a summary"))
+    if any("[REPL Result]" in m["content"] for m in request["messages"]):
+        return _message(("text", "FINAL: done"))
+    return _message(("text", ROOT_CELL))
+
+
+def test_smoke_query_runs_both_arms_and_never_gives_a_verdict(bench, monkeypatch, capsys):
+    client = _StubClient(_rlm_reply)
+    monkeypatch.setattr(bench, "anthropic_client", lambda: client)
+    argv = ["--provider", "anthropic", "--model", "claude-opus-5-5", "--smoke-query", "Hi?"]
+    assert bench.run_g2_cli(argv) == 0
+    report = capsys.readouterr().out
+    assert report.count(bench.SMOKE_BANNER) == 2
+    assert "VERDICT" not in report and "Validity" not in report
+    assert "python finish=completed" in report and "monty  finish=completed" in report
+    assert all("temperature" not in r for r in client.messages.requests)
+
+
+def test_smoke_query_with_refusals_exits_without_success(bench, monkeypatch, capsys):
+    client = _StubClient(lambda _r: _message(("text", "no"), stop_reason="refusal"))
+    monkeypatch.setattr(bench, "anthropic_client", lambda: client)
+    argv = ["--provider", "anthropic", "--model", "claude-opus-5-5", "--smoke-query", "Hi?"]
+    assert bench.run_g2_cli(argv) == bench.EXIT_CODES["invalid"]
+    assert "VERDICT" not in capsys.readouterr().out
+
+
+def test_smoke_query_refuses_an_output_file(bench, tmp_path):
+    out = tmp_path / "r.jsonl"
+    argv = ["--provider", "anthropic", "--model", "m", "--smoke-query", "x", "--out", str(out)]
+    assert bench.run_g2_cli(argv) == bench.EXIT_REFUSED
+    assert not out.exists()

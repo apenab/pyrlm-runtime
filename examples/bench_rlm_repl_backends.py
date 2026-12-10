@@ -60,7 +60,9 @@ from pyrlm_runtime.adapters import (
     AzureOpenAIAdapter,
     FakeAdapter,
     ModelAdapter,
+    ModelResponse,
     OpenAICompatAdapter,
+    Usage,
 )
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE
 from pyrlm_runtime import prompts as runtime_prompts
@@ -702,12 +704,113 @@ def make_fake_adapter_factory(
     return make
 
 
-PROVIDERS = {"openai_compat": OpenAICompatAdapter, "azure": AzureOpenAIAdapter}
+# Pre-registered for --provider anthropic (amendment of 2026-12-10).
+ANTHROPIC_EFFORT = "medium"
+# Thinking is always on and counts against max_tokens: RLM's caps (4096 root,
+# 1024 subcalls, 800 compaction) would cut a reply before any text.
+ANTHROPIC_MAX_TOKENS_FLOOR = 16000
+
+
+class ProviderUnavailable(Exception):
+    """The provider cannot be used on this machine (a missing package)."""
+
+
+class ProviderCallFailed(RuntimeError):
+    """The provider answered HTTP 200 without a usable reply."""
+
+
+def anthropic_client() -> Any:
+    """The zero-arg client: ANTHROPIC_API_KEY, or the ``ant auth login`` profile.
+
+    ``max_retries=0``: SDK retries are invisible to the harness, so every failed
+    attempt must reach ``MeteredAdapter`` and invalidate the run.
+    """
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise ProviderUnavailable(
+            "--provider anthropic needs the anthropic package, which is not a project"
+            " dependency. Run with: uv run --with anthropic python"
+            " examples/bench_rlm_repl_backends.py g2 ..."
+        ) from exc
+    return anthropic.Anthropic(max_retries=0)
+
+
+class AnthropicAdapter:
+    """Claude Messages API adapter for the G2 harness only (not part of the library).
+
+    Never sends ``temperature``, ``top_p``, ``top_k`` or ``thinking``: the model
+    rejects sampling parameters and always thinks. No ``fallbacks``, so one model
+    answers every call. A reply with no text, a refusal, or a reply from another
+    model raises ``ProviderCallFailed``, which ``MeteredAdapter`` counts.
+    """
+
+    def __init__(self, model: str, client: Any) -> None:
+        self.model = model
+        self.client = client
+
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,  # noqa: ARG002 - the model rejects sampling parameters
+    ) -> ModelResponse:
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        turns = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages
+            if m["role"] != "system"
+        ]
+        request: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max(max_tokens, ANTHROPIC_MAX_TOKENS_FLOOR),
+            "messages": turns,
+            "output_config": {"effort": ANTHROPIC_EFFORT},
+        }
+        if system:
+            request["system"] = system
+        response = self.client.messages.create(**request)
+        stop = response.stop_reason
+        if stop == "refusal":
+            raise ProviderCallFailed(f"refusal ({getattr(response, 'stop_details', None)})")
+        if response.model != self.model:
+            raise ProviderCallFailed(f"answered by {response.model}, not {self.model}")
+        text = "".join(block.text for block in response.content if block.type == "text")
+        if not text.strip():
+            raise ProviderCallFailed(f"no text in the reply (stop_reason={stop})")
+        usage = response.usage
+        prompt = (
+            usage.input_tokens
+            + (usage.cache_creation_input_tokens or 0)
+            + (usage.cache_read_input_tokens or 0)
+        )
+        return ModelResponse(
+            text=text,
+            usage=Usage(
+                prompt_tokens=prompt,
+                completion_tokens=usage.output_tokens,
+                total_tokens=prompt + usage.output_tokens,
+            ),
+            model_id=response.model,
+            meta={"stop_reason": stop},
+        )
+
+
+PROVIDERS = {
+    "openai_compat": OpenAICompatAdapter,
+    "azure": AzureOpenAIAdapter,
+    "anthropic": AnthropicAdapter,
+}
 
 
 def make_real_adapter_factory(
     provider: str, model: str
 ) -> Callable[[dict[str, Any], str], ModelAdapter]:
+    """Raises ProviderUnavailable before any model call."""
+    if provider == "anthropic":
+        client = anthropic_client()
+        return lambda _query, _backend: AnthropicAdapter(model, client)
     adapter_class = PROVIDERS[provider]
     return lambda _query, _backend: adapter_class(model=model)
 
@@ -725,9 +828,16 @@ def main_g2(argv: list[str]) -> int:
     parser.add_argument("--provider", choices=sorted(PROVIDERS))
     parser.add_argument("--model")
     parser.add_argument("--out", type=Path, help="new JSONL file, one record per run")
+    parser.add_argument(
+        "--smoke-query",
+        metavar="TEXT",
+        help="run TEXT (not a registered query) once on each arm over the corpus; no verdict",
+    )
     args = parser.parse_args(argv)
     if args.fake and args.out:
         parser.error("--out is for real runs; a --fake run is not a G2 result")
+    if args.smoke_query is not None and (args.out or args.fake):
+        parser.error("--smoke-query takes --provider and --model only; it is not a G2 result")
     if args.out and args.out.exists():
         parser.error(f"--out {args.out} exists; a G2 run is never appended to or resumed")
 
@@ -742,10 +852,16 @@ def main_g2(argv: list[str]) -> int:
     except InputsChanged as exc:
         print(f"REFUSED before any model call: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    if args.fake:
-        make_adapter = make_fake_adapter_factory(queries, args.fake_sandbox_every)
-    else:
-        make_adapter = make_real_adapter_factory(args.provider, args.model)
+    try:
+        if args.fake:
+            make_adapter = make_fake_adapter_factory(queries, args.fake_sandbox_every)
+        else:
+            make_adapter = make_real_adapter_factory(args.provider, args.model)
+    except ProviderUnavailable as exc:
+        print(f"REFUSED before any model call: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.smoke_query is not None:
+        return run_smoke(args.smoke_query, context, make_adapter)
     out = args.out.open("x", encoding="utf-8") if args.out else None
 
     def on_record(record: G2Record) -> None:
@@ -769,6 +885,66 @@ def main_g2(argv: list[str]) -> int:
     if args.fake and result.outcome != "invalid":
         return 0
     return EXIT_CODES[result.outcome]
+
+
+SMOKE_BANNER = "SMOKE RUN (one unregistered query, both arms)"
+
+
+class UsageTally:
+    """Sums the usage of every successful ``complete()`` (smoke runs only)."""
+
+    def __init__(self, inner: ModelAdapter) -> None:
+        self.inner = inner
+        self.calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        response = self.inner.complete(messages, **kwargs)
+        with self._lock:
+            self.calls += 1
+            self.prompt_tokens += response.usage.prompt_tokens
+            self.completion_tokens += response.usage.completion_tokens
+        return response
+
+
+def run_smoke(
+    text: str,
+    context: Context,
+    make_adapter: Callable[[dict[str, Any], str], ModelAdapter],
+) -> int:
+    """Run one unregistered query through the paired path and report each arm.
+
+    It never computes or prints a G2 verdict. Exit 0 when both arms ran without
+    raising and every model call succeeded, 2 otherwise.
+    """
+    query = {"id": "smoke", "category": "smoke", "query": text, "expected": ""}
+    tallies: dict[str, UsageTally] = {}
+
+    def make(q: dict[str, Any], backend: str) -> ModelAdapter:
+        tallies[backend] = UsageTally(make_adapter(q, backend))
+        return tallies[backend]
+
+    print(f"{SMOKE_BANNER}\nquery: {text}\n", flush=True)
+    records = run_g2([query], context, make)
+    clean = True
+    for record in records:
+        tally = tallies[record.backend]
+        clean &= record.exception is None and record.provider_errors == 0
+        print(
+            f"{record.backend:<6} finish={record.finish_reason or record.exception}"
+            f" elapsed_s={record.elapsed_s:.1f} steps={record.steps} cells={record.cells}"
+            f" sandbox_err={record.sandbox_error_cells} call_errors={record.provider_errors}"
+            f" calls={tally.calls} prompt_tokens={tally.prompt_tokens}"
+            f" completion_tokens={tally.completion_tokens} trace_tokens={record.tokens}"
+        )
+        print(f"       output: {record.output[:300]!r}")
+    print(f"\n{SMOKE_BANNER}: this is not a G2 verdict.")
+    return 0 if clean else EXIT_CODES["invalid"]
 
 
 def run_g2_cli(argv: list[str]) -> int:
