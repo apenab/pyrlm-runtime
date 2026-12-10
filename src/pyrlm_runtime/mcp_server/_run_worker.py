@@ -41,7 +41,6 @@ SUMMARY_CHARS = 500
 """Longest ``code``, ``output`` or ``error`` text in a step summary."""
 
 _READS_BY_ID = frozenset({"get_logical_document", "get_pages", "get_pages_text"})
-_SUBCALL_KINDS = frozenset({"subcall", "recursive_subcall"})
 _BACKEND = "the retrieval backend"
 _MAX_STEPS_SUMMARY = "[max_steps_summary]"
 """``prompt_summary`` of the answer call ``RLM`` makes after the last root step."""
@@ -190,15 +189,16 @@ class ProgressListener:
     ``tokens_used`` is :attr:`Trace.total_tokens`, the number the final result
     reports, so recursive subcalls are not counted twice. ``root_steps``
     leaves out the summary call after the last step, so it never passes
-    ``max_steps``.
+    ``max_steps``. ``subcalls`` is the run's :attr:`Policy.subcalls`, the
+    count ``max_subcalls`` limits, recursive subtrees included.
     """
 
-    def __init__(self, writer: JsonlWriter) -> None:
+    def __init__(self, writer: JsonlWriter, policy: Policy) -> None:
         self._writer = writer
+        self._policy = policy
         self._trace = Trace(steps=[])
         self._lock = threading.Lock()
         self._root_steps = 0
-        self._subcalls = 0
 
     def handle(self, event: RLMEvent) -> None:
         step = event.step
@@ -212,15 +212,13 @@ class ProgressListener:
                 and step.prompt_summary != _MAX_STEPS_SUMMARY
             ):
                 self._root_steps += 1
-            if step.depth == 0 and step.kind in _SUBCALL_KINDS:
-                self._subcalls += 1
             self._writer.write(
                 {
                     "event": "step",
                     "step": summarize_step(step),
                     "progress": {
                         "root_steps": self._root_steps,
-                        "subcalls": self._subcalls,
+                        "subcalls": self._policy.subcalls,
                         "tokens_used": self._trace.total_tokens,
                     },
                 }
@@ -290,13 +288,15 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
     def record(doc_id: str) -> None:
         writer.write({"event": "document", "doc_id": str(doc_id)})
 
+    # RLM.run counts on this very object, so the listener can read its subcalls.
+    policy = Policy(
+        max_steps=request["max_steps"],
+        max_subcalls=config.rlm_max_subcalls,
+        max_total_tokens=request["max_total_tokens"],
+    )
     rlm = replace(
         rlm,
-        policy=Policy(
-            max_steps=request["max_steps"],
-            max_subcalls=config.rlm_max_subcalls,
-            max_total_tokens=request["max_total_tokens"],
-        ),
+        policy=policy,
         adapter=SanitizingAdapter(rlm.adapter),
         subcall_adapter=None
         if rlm.subcall_adapter is None
@@ -310,7 +310,7 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
         retriever=None
         if rlm.retriever is None
         else RecordingRetriever(RetrievalService(rlm.retriever, config), rlm.retriever, record),
-        event_listener=ProgressListener(writer),
+        event_listener=ProgressListener(writer, policy),
     )
     context = None if context_text is None else Context.from_text(context_text)
     answer, trace = rlm.run(request["query"], context)

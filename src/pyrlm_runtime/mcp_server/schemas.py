@@ -123,7 +123,10 @@ class RunProgress(BaseModel):
 
     root_steps: int = Field(description="Root model calls made; the run stops at max_steps.")
     max_steps: int = Field(description="Root step limit after clamping.")
-    subcalls: int = Field(description="Subcalls made by the root agent.")
+    subcalls: int = Field(
+        description="Subcalls made so far, recursive ones included; the run's subcall limit "
+        "counts the same."
+    )
     tokens_used: int
     max_total_tokens: int = Field(description="Token limit after clamping.")
     elapsed_s: float
