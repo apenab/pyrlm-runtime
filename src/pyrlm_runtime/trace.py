@@ -65,14 +65,17 @@ class Trace:
         usage is the child's total, followed by copies of the child's steps. The
         aggregate is skipped so those calls are not counted twice. A
         ``recursive_subcall`` step with ``error`` set has no copies after it and
-        is counted.
+        is counted. Cache-hit steps carry cached ``usage`` for observability but
+        make no model call and are excluded.
         """
         with self._lock:
             steps = list(self.steps)
         return sum(
             step.usage.total_tokens
             for step in steps
-            if step.usage and not (step.kind == "recursive_subcall" and step.error is None)
+            if step.usage
+            and not step.cache_hit
+            and not (step.kind == "recursive_subcall" and step.error is None)
         )
 
     def to_json(self) -> str:
