@@ -1,0 +1,128 @@
+s01 python completed cells=5 sandbox_err=0
+s01 monty  completed cells=3 sandbox_err=0
+s02 monty  completed cells=4 sandbox_err=0
+s02 python completed cells=2 sandbox_err=0
+s03 python completed cells=2 sandbox_err=0
+s03 monty  completed cells=2 sandbox_err=0
+s04 monty  completed cells=3 sandbox_err=0
+s04 python completed cells=2 sandbox_err=0
+s05 python completed cells=3 sandbox_err=0
+s05 monty  completed cells=2 sandbox_err=0
+s06 monty  completed cells=3 sandbox_err=0
+s06 python completed cells=2 sandbox_err=0
+s07 python completed cells=4 sandbox_err=0
+s07 monty  completed cells=4 sandbox_err=0
+s08 monty  completed cells=3 sandbox_err=0
+s08 python completed cells=4 sandbox_err=0
+s09 python completed cells=2 sandbox_err=0
+s09 monty  completed cells=2 sandbox_err=0
+s10 monty  completed cells=4 sandbox_err=0
+s10 python completed cells=5 sandbox_err=0
+s11 python completed cells=2 sandbox_err=0
+s11 monty  completed cells=5 sandbox_err=0
+s12 monty  completed cells=6 sandbox_err=0
+s12 python completed cells=5 sandbox_err=0
+s13 python completed cells=3 sandbox_err=0
+s13 monty  completed cells=4 sandbox_err=0
+s14 monty  completed cells=1 sandbox_err=0
+s14 python completed cells=2 sandbox_err=0
+s15 python completed cells=1 sandbox_err=0
+s15 monty  completed cells=2 sandbox_err=0
+s16 monty  completed cells=1 sandbox_err=0
+s16 python completed cells=2 sandbox_err=0
+s17 python completed cells=2 sandbox_err=0
+s17 monty  completed cells=2 sandbox_err=0
+s18 monty  completed cells=2 sandbox_err=0
+s18 python completed cells=3 sandbox_err=0
+r01 python completed cells=3 sandbox_err=0
+r01 monty  completed cells=3 sandbox_err=0
+r02 monty  completed cells=3 sandbox_err=0
+r02 python completed cells=2 sandbox_err=0
+r03 python completed cells=3 sandbox_err=0
+r03 monty  completed cells=3 sandbox_err=0
+r04 monty  completed cells=2 sandbox_err=0
+r04 python completed cells=3 sandbox_err=0
+r05 python completed cells=4 sandbox_err=0
+r05 monty  completed cells=3 sandbox_err=0
+r06 monty  completed cells=2 sandbox_err=0
+r06 python completed cells=2 sandbox_err=0
+r07 python completed cells=4 sandbox_err=0
+r07 monty  completed cells=3 sandbox_err=0
+r08 monty  completed cells=2 sandbox_err=0
+r08 python completed cells=3 sandbox_err=0
+r09 python completed cells=3 sandbox_err=0
+r09 monty  completed cells=2 sandbox_err=0
+r10 monty  completed cells=4 sandbox_err=0
+r10 python completed cells=3 sandbox_err=0
+r11 python completed cells=3 sandbox_err=0
+r11 monty  completed cells=3 sandbox_err=0
+r12 monty  completed cells=2 sandbox_err=0
+r12 python completed cells=4 sandbox_err=0
+r13 python completed cells=3 sandbox_err=0
+r13 monty  completed cells=2 sandbox_err=0
+r14 monty  completed cells=3 sandbox_err=0
+r14 python completed cells=3 sandbox_err=0
+r15 python completed cells=2 sandbox_err=0
+r15 monty  completed cells=3 sandbox_err=0
+r16 monty  completed cells=3 sandbox_err=0
+r16 python completed cells=3 sandbox_err=0
+r17 python completed cells=3 sandbox_err=0
+r17 monty  completed cells=3 sandbox_err=0
+r18 monty  completed cells=3 sandbox_err=0
+r18 python completed cells=2 sandbox_err=0
+a01 python completed cells=4 sandbox_err=0
+a01 monty  completed cells=4 sandbox_err=0
+a02 monty  completed cells=5 sandbox_err=0
+a02 python completed cells=4 sandbox_err=0
+a03 python completed cells=3 sandbox_err=0
+a03 monty  completed cells=4 sandbox_err=0
+a04 monty  completed cells=6 sandbox_err=0
+a04 python completed cells=6 sandbox_err=0
+a05 python completed cells=4 sandbox_err=0
+a05 monty  completed cells=3 sandbox_err=0
+a06 monty  completed cells=5 sandbox_err=0
+a06 python completed cells=3 sandbox_err=0
+a07 python completed cells=4 sandbox_err=0
+a07 monty  completed cells=5 sandbox_err=0
+a08 monty  completed cells=6 sandbox_err=0
+a08 python completed cells=5 sandbox_err=0
+a09 python completed cells=3 sandbox_err=0
+a09 monty  completed cells=6 sandbox_err=0
+a10 monty  completed cells=5 sandbox_err=0
+a10 python completed cells=5 sandbox_err=0
+a11 python completed cells=4 sandbox_err=0
+a11 monty  completed cells=4 sandbox_err=0
+a12 monty  completed cells=6 sandbox_err=0
+a12 python completed cells=4 sandbox_err=0
+a13 python completed cells=5 sandbox_err=0
+a13 monty  completed cells=4 sandbox_err=0
+a14 monty  completed cells=5 sandbox_err=0
+a14 python completed cells=5 sandbox_err=0
+a15 python completed cells=4 sandbox_err=0
+a15 monty  completed cells=4 sandbox_err=0
+a16 monty  completed cells=6 sandbox_err=0
+a16 python completed cells=3 sandbox_err=0
+a17 python completed cells=5 sandbox_err=0
+a17 monty  completed cells=4 sandbox_err=0
+a18 monty  completed cells=5 sandbox_err=0
+a18 python completed cells=3 sandbox_err=0
+
+arm       runs  completed  correct  cells  sandbox err  raised  call errors     tokens
+python      54     100.0%       54    178         0.0%       0            0     944589
+monty       54     100.0%       54    189         0.0%       0            0    1113259
+
+Validity:
+  [proven] queries.json, corpus.json and the supplement match their pins
+  [proven] at least 50 queries (54)
+  [proven] every query ran exactly once on each arm
+  [proven] no run raised (0 did; 54 of 54 queries ran on both arms without raising)
+  [proven] every model call succeeded on both arms (failed: {'python': 0, 'monty': 0})
+  [proven] no step came from a cache (0 did)
+  [proven] one model for both arms (['claude-opus-5-5'])
+  [proven] each arm executed a cell ({'python': 178, 'monty': 189})
+
+(a) monty sandbox-error cells 0/189 = 0.0% <= 10%: pass
+(b) completion drop 100.0% - 100.0% = 0.0 points <= 10: pass
+COMPLETION: python 54/54 (100.0%), monty 54/54 (100.0%)
+VERDICT: L3 PASSES G2
+exit=0
