@@ -603,6 +603,46 @@ def test_agent_searches_get_the_server_scope_and_reads_are_recorded():
     assert not hasattr(retriever, "list_logical_doc_ids")
 
 
+def test_agent_page_and_listing_reads_get_the_server_size_limits():
+    from pyrlm_runtime.mcp_server._run_worker import RecordingRetriever
+    from pyrlm_runtime.mcp_server.service import InvalidRequest, RetrievalService
+
+    class SizeSpy(PagedRetriever):
+        def get_pages(self, logical_doc_id, **kwargs):
+            self.calls.append(("get_pages", kwargs))
+            return super().get_pages(logical_doc_id, **kwargs)
+
+        def get_pages_text(self, logical_doc_id, **kwargs):
+            self.calls.append(("get_pages_text", kwargs))
+            return "text"
+
+        def get_logical_document(self, logical_doc_id, *, max_pages=2000):
+            self.calls.append(("get_logical_document", {"max_pages": max_pages}))
+            return {"doc_id": logical_doc_id, "content": "c"}
+
+        def list_logical_doc_ids(self, *, max_docs=10000):
+            self.calls.append(("list_logical_doc_ids", {"max_docs": max_docs}))
+            return ["a"]
+
+    raw = SizeSpy()
+    retriever = RecordingRetriever(RetrievalService(raw, ServerConfig(max_pages=3)), raw, print)
+    huge = 100_000
+
+    retriever.get_pages("a", pages=[1], radius=huge, max_pages=huge)
+    retriever.get_pages_text("a", radius=-5, max_pages=huge)
+    retriever.get_logical_document("a", max_pages=huge)
+    retriever.list_logical_doc_ids(max_docs=huge)
+    with pytest.raises(InvalidRequest, match="between 1 and 3 page numbers"):
+        retriever.get_pages("a", pages=[1, 2, 3, 4])
+
+    assert raw.calls == [
+        ("get_pages", {"pages": [1], "radius": 3, "max_pages": 3}),
+        ("get_pages_text", {"pages": None, "radius": 0, "max_pages": 3}),
+        ("get_logical_document", {"max_pages": 2000}),
+        ("list_logical_doc_ids", {"max_docs": 10_000}),
+    ]
+
+
 class TestAgentDataRules:
     def test_denied_metadata_cannot_be_filtered_on_or_read(self, run_cells):
         steps = run_cells(
