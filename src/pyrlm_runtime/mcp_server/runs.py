@@ -53,6 +53,12 @@ MAX_TRACE_STEPS = 50
 MAX_DOCUMENTS_READ = 50
 """Distinct document ids kept per run, in first-read order."""
 
+MAX_DOC_ID_CHARS = 512
+"""Longest document id kept; a longer one is left out, since a cut id names nothing."""
+
+MAX_ERROR_CHARS = 2_000
+"""Longest error message kept from a worker."""
+
 _BEARER_TOKEN = ENV_PREFIX + "BEARER_TOKEN"
 
 _POLL_S = 0.2
@@ -304,7 +310,7 @@ class RunRegistry:
                         result = event
                         break
                     if kind == "error":
-                        error = str(event["message"])
+                        error = str(event["message"])[:MAX_ERROR_CHARS]
                     else:
                         with self._cond:
                             _apply(run, kind, event)
@@ -458,20 +464,29 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _fit(response: RLMRunResponse, budget: int) -> RLMRunResponse:
-    """Fit ``response`` within ``budget`` serialised characters.
+    """Fit ``response`` within ``budget`` characters of JSON, the text the tools send.
 
-    Drops the oldest trace steps first, then the end of the answer.
+    Drops the oldest trace steps first, then the last document ids, then the
+    end of the answer. The error is capped when it is read
+    (:data:`MAX_ERROR_CHARS`) and kept whole here, so a run never loses why it
+    failed.
     """
     trace = list(response.trace or [])
+    documents = list(response.documents_read)
     answer = response.answer
-    while (excess := _size(response) - budget) > 0 and (trace or answer):
+    while (excess := _size(response) - budget) > 0:
         if trace:
             trace.pop(0)
-        else:
+        elif documents:
+            documents.pop()
+        elif answer:
             answer = answer[: max(0, len(answer) - excess)]
+        else:
+            break
         response = response.model_copy(
             update={
                 "trace": trace if response.trace is not None else None,
+                "documents_read": documents,
                 "answer": answer,
                 "truncated": True,
             }
@@ -491,4 +506,6 @@ def _apply(run: _Run, kind: str, event: dict[str, Any]) -> None:
         run.subcalls = int(progress["subcalls"])
         run.tokens_used = int(progress["tokens_used"])
     elif kind == "document" and len(run.documents_read) < MAX_DOCUMENTS_READ:
-        run.documents_read.setdefault(str(event["doc_id"]), None)
+        doc_id = str(event["doc_id"])
+        if len(doc_id) <= MAX_DOC_ID_CHARS:
+            run.documents_read.setdefault(doc_id, None)

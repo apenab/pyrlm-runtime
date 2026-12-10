@@ -155,7 +155,8 @@ class RLMRunResponse(BaseModel):
     answer: str | None = None
     progress: RunProgress
     documents_read: list[str] = Field(
-        description="Ids the agent read by id or by page, in first-read order; capped at 50."
+        description="Ids the agent read by id or by page and found, in first-read order; "
+        "capped at 50, and an id longer than 512 characters is left out."
     )
     trace: list[TraceStepSummary] | None = Field(
         default=None, description="Last steps of the run, present only with include_trace=true."
@@ -168,6 +169,6 @@ class RLMRunResponse(BaseModel):
     )
     truncated: bool = Field(
         default=False,
-        description="True when trace steps or the end of the answer were dropped to fit the "
-        "response size cap.",
+        description="True when trace steps, document ids or the end of the answer were "
+        "dropped to fit the response size cap.",
     )

@@ -6,7 +6,8 @@ parent is gone, and the worker exits at once. The worker answers with JSONL on
 stdout, one object per line:
 
 - ``{"event": "step", "step": {...}, "progress": {...}}`` after each trace step;
-- ``{"event": "document", "doc_id": "..."}`` after each read by id or by page;
+- ``{"event": "document", "doc_id": "..."}`` after each read by id or by page
+  that found something;
 - ``{"event": "result", "finish_reason": ..., "answer": ..., "tokens_used": ...}``;
 - ``{"event": "error", "message": "..."}``, whose message is safe to show a client.
 
@@ -120,13 +121,12 @@ class RecordingRetriever:
     Searches go through :meth:`RetrievalService.scoped_hits`, like the
     ``search`` tool. ``get`` and the optional page methods of the wrapped
     retriever return their results without the denied metadata and call
-    ``record`` with their id after they succeed. Any other method, such as
-    ``list_logical_doc_ids``, passes through unscoped. Page reads get the
-    server's ``max_pages`` (:meth:`RetrievalService.page_args`), and
+    ``record`` with their id when they found something. Any other method,
+    such as ``list_logical_doc_ids``, passes through unscoped. Page reads get
+    the server's ``max_pages`` (:meth:`RetrievalService.page_args`), and
     ``get_logical_document`` and ``list_logical_doc_ids`` their own size
-    caps. Errors of every method
-    reach the agent as :class:`BackendError`, or ``KeyError`` for an unknown
-    id. An attribute the wrapped retriever lacks is missing here too: ``RLM``
+    caps. Errors of every method reach the agent as :class:`BackendError`, or
+    ``KeyError`` for an unknown id. An attribute the wrapped retriever lacks is missing here too: ``RLM``
     probes for optional methods with ``getattr``.
     """
 
@@ -158,7 +158,8 @@ class RecordingRetriever:
     def get(self, doc_id: str) -> dict[str, Any]:
         with _sanitized(_BACKEND, doc_id):
             document = self._redacted(self._raw.get(doc_id))
-        self._record(doc_id)
+        if document:
+            self._record(doc_id)
         return document
 
     def __getattr__(self, name: str) -> Any:
@@ -178,7 +179,8 @@ class RecordingRetriever:
             kwargs = self._bounded(name, kwargs)
             with _sanitized(_BACKEND, doc_id):
                 result = self._redacted(attribute(doc_id, *args, **kwargs))
-            self._record(doc_id)
+            if result:
+                self._record(doc_id)
             return result
 
         return recorded
