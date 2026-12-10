@@ -138,6 +138,30 @@ class RetrievalService:
             raw_hits, mode=chosen, top_k_applied=top_k_applied, include_content=include_content
         )
 
+    def scoped_hits(
+        self, query: str, *, mode: str, top_k: int, filters: dict[str, Any] | None
+    ) -> list[dict[str, Any]]:
+        """Raw hits of a search that follows the server's rules, denied metadata removed.
+
+        The rules are those of :meth:`search`: the query, mode and filter keys
+        are checked, ``top_k`` is clamped and ``base_filters`` are merged in.
+
+        Raises:
+            InvalidRequest: the request breaks one of the rules.
+        """
+        chosen = self.check_request(query, mode, filters)
+        hits = search_with(
+            self._scoped, chosen, query, top_k=self.clamp_top_k(top_k), filters=filters
+        )
+        return [self.redact(hit) for hit in hits]
+
+    def redact(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """A shallow copy of a retriever result without the denied metadata."""
+        metadata = raw.get("metadata")
+        if not isinstance(metadata, dict):
+            return dict(raw)
+        return {**raw, "metadata": self._metadata(raw)}
+
     def check_request(
         self, query: str, mode: str | None, filters: dict[str, Any] | None
     ) -> SearchMode:

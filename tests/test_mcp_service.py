@@ -118,6 +118,17 @@ class TestSearch:
         assert response.results[0].metadata == {"year": 2020}
         assert retriever.search("revenue")[0]["metadata"] == {"ssn": "1", "year": 2020}
 
+    def test_scoped_hits_drop_denied_metadata_without_mutating_retriever_hits(self):
+        docs = [{"doc_id": "x", "content": "revenue", "metadata": {"ssn": "1", "year": 2020}}]
+        retriever = InMemoryRetriever(docs)
+        service = _service(retriever, metadata_denylist=("ssn",), base_filters={"year": 2020})
+
+        hits = service.scoped_hits("revenue", mode="lexical", top_k=10, filters=None)
+
+        assert [hit["metadata"] for hit in hits] == [{"year": 2020}]
+        assert retriever.calls[-1][1]["filters"] == {"year": 2020}
+        assert retriever.search("revenue")[0]["metadata"] == {"ssn": "1", "year": 2020}
+
 
 class TestScopedRetriever:
     def test_base_filters_win_over_client_filters(self):

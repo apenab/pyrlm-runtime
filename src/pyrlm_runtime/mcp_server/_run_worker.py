@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 from pyrlm_runtime import RLM, Context, MontyLimits, Policy, Trace, TraceStep
 
 from .config import ENV_PREFIX, Secrets, ServerConfig, build_adapter, build_retriever, load_object
-from .service import ScopedRetriever
+from .service import RetrievalService
 from .stdio import claim_stdio
 
 if TYPE_CHECKING:
@@ -62,38 +62,40 @@ class JsonlWriter:
 
 
 class RecordingRetriever:
-    """Scope searches like the server's tools and report each id the agent reads.
+    """Apply the server's data rules to the agent's retriever and report each id it reads.
 
-    Searches go through :class:`ScopedRetriever`. ``get`` and the optional
-    page methods of the wrapped retriever call ``record`` with their id after
-    they succeed. Any other attribute passes through, and an attribute the
-    wrapped retriever lacks is missing here too: ``RLM`` probes for optional
-    methods with ``getattr``.
+    Searches go through :meth:`RetrievalService.scoped_hits`, like the
+    ``search`` tool. ``get`` and the optional page methods of the wrapped
+    retriever return their results without the denied metadata and call
+    ``record`` with their id after they succeed. Any other attribute passes
+    through, and an attribute the wrapped retriever lacks is missing here too:
+    ``RLM`` probes for optional methods with ``getattr``.
     """
 
     def __init__(
-        self,
-        retriever: Any,
-        config: ServerConfig,
-        record: Callable[[str], None],
+        self, service: RetrievalService, retriever: Any, record: Callable[[str], None]
     ) -> None:
+        self._service = service
         self._raw = retriever
-        self._scoped = ScopedRetriever(
-            retriever, base_filters=config.base_filters, max_top_k=config.max_top_k
-        )
         self._record = record
 
-    def search(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self._scoped.search(query, **kwargs)
+    def search(
+        self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return self._service.scoped_hits(query, mode="lexical", top_k=top_k, filters=filters)
 
-    def vector_search(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self._scoped.vector_search(query, **kwargs)
+    def vector_search(
+        self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return self._service.scoped_hits(query, mode="semantic", top_k=top_k, filters=filters)
 
-    def hybrid_search(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self._scoped.hybrid_search(query, **kwargs)
+    def hybrid_search(
+        self, query: str, *, top_k: int = 10, filters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return self._service.scoped_hits(query, mode="hybrid", top_k=top_k, filters=filters)
 
     def get(self, doc_id: str) -> dict[str, Any]:
-        document = self._raw.get(doc_id)
+        document = self._redacted(self._raw.get(doc_id))
         self._record(doc_id)
         return document
 
@@ -103,11 +105,20 @@ class RecordingRetriever:
             return attribute
 
         def recorded(doc_id: str, *args: Any, **kwargs: Any) -> Any:
-            result = attribute(doc_id, *args, **kwargs)
+            result = self._redacted(attribute(doc_id, *args, **kwargs))
             self._record(doc_id)
             return result
 
         return recorded
+
+    def _redacted(self, result: Any) -> Any:
+        if isinstance(result, dict):
+            return self._service.redact(result)
+        if isinstance(result, list):
+            return [
+                self._service.redact(item) if isinstance(item, dict) else item for item in result
+            ]
+        return result
 
 
 class ProgressListener:
@@ -227,7 +238,7 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
         parallel_subcalls=config.rlm_parallel_subcalls,
         retriever=None
         if rlm.retriever is None
-        else RecordingRetriever(rlm.retriever, config, record),
+        else RecordingRetriever(RetrievalService(rlm.retriever, config), rlm.retriever, record),
         event_listener=ProgressListener(writer),
     )
     context = None if context_text is None else Context.from_text(context_text)
