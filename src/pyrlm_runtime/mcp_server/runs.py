@@ -15,8 +15,10 @@ import contextlib
 import json
 import logging
 import math
+import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -258,7 +260,7 @@ class RunRegistry:
         if run.status != "running" or run.kill is not None:
             return
         run.kill = (status, message)
-        run.proc.kill()
+        _kill_group(run.proc)
 
     def _follow(self, run: _Run, request: bytes) -> None:
         proc = run.proc
@@ -355,6 +357,16 @@ class RunRegistry:
             )
             return math.inf
         return min(timeout_at, lease_at)
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the worker and every process it started in its group.
+
+    The worker leads its own group (``start_new_session=True``), so the
+    group id is its pid.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _apply(run: _Run, kind: str, event: dict[str, Any]) -> None:
