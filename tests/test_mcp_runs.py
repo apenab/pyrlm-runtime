@@ -393,3 +393,24 @@ def test_worker_exits_when_its_parent_closes_stdin(tmp_path, monkeypatch, marker
         proc.kill()
         proc.wait()
         proc.stdout.close()
+
+
+def test_agent_searches_get_the_server_scope_and_reads_are_recorded():
+    from pyrlm_runtime.mcp_server._run_worker import RecordingRetriever
+
+    raw = PagedRetriever()
+    read: list[str] = []
+    config = ServerConfig(base_filters={"doc_id": "a"}, max_top_k=2)
+    retriever = RecordingRetriever(raw, config, read.append)
+
+    hits = retriever.hybrid_search("revenue", top_k=40, filters={"doc_id": "b"})
+    retriever.get("a-p1")
+    retriever.get_pages("a", pages=[2])
+
+    assert raw.calls[-1] == (
+        "hybrid_search",
+        {"query": "revenue", "top_k": 2, "filters": {"doc_id": "a"}},
+    )
+    assert {hit["logical_doc_id"] for hit in hits} == {"a"}
+    assert read == ["a-p1", "a"]
+    assert not hasattr(RecordingRetriever(raw, config, read.append), "list_logical_doc_ids")
