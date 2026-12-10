@@ -8,18 +8,19 @@ server instructions only mention registered tools.
 from __future__ import annotations
 
 import enum
+import json
 import logging
 import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -29,9 +30,16 @@ from pyrlm_runtime.adapters import ModelAdapter
 from . import prompts
 from .config import ConfigError, ServerConfig
 from .deep_search import DeepSearchService, PipelineStopped
-from .schemas import DeepSearchResponse, DocumentResponse, PagesResponse, SearchResponse
+from .runs import FAILURE_STATUSES, RunRegistry
+from .schemas import (
+    DeepSearchResponse,
+    DocumentResponse,
+    PagesResponse,
+    RLMRunResponse,
+    SearchResponse,
+)
 from .security import sanitize_error
-from .service import RetrievalService, ServerBusy, ServiceError, TimedOut
+from .service import InvalidRequest, RetrievalService, ServerBusy, ServiceError, TimedOut
 
 logger = logging.getLogger("pyrlm_runtime.mcp_server")
 
@@ -42,11 +50,16 @@ class Capability(enum.Enum):
     RETRIEVER = "retriever"
     PAGE_READER = "page_reader"
     LLM = "llm"
+    RLM = "rlm"
 
 
 _READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 # Each call spends LLM tokens on the server: not idempotent, so clients do not retry it.
 _PAID = ToolAnnotations(read_only_hint=True, idempotent_hint=False, open_world_hint=False)
+# Starts a paid agent run: a retry starts a second one.
+_RUN = ToolAnnotations(read_only_hint=False, idempotent_hint=False, open_world_hint=False)
+# Changes a run's state, but cancelling twice ends the same way.
+_RUN_CANCEL = ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False)
 
 
 @dataclass(frozen=True)
@@ -77,6 +90,9 @@ _TOOL_MATRIX: tuple[_ToolSpec, ...] = (
         _PAID,
         prompts.DEEP_SEARCH_INSTRUCTION,
     ),
+    _ToolSpec("rlm_run", frozenset({Capability.RLM}), _RUN, prompts.RLM_RUN_INSTRUCTION),
+    _ToolSpec("rlm_run_status", frozenset({Capability.RLM}), _READ_ONLY, ""),
+    _ToolSpec("rlm_run_cancel", frozenset({Capability.RLM}), _RUN_CANCEL, ""),
 )
 
 
@@ -90,14 +106,17 @@ def build_server(
 
     ``search`` and ``get_document`` need a retriever; ``get_pages`` also needs
     the retriever to have a ``get_pages`` method; ``deep_search`` needs a
-    retriever and an LLM ``adapter`` (see :func:`build_adapter`). Serve the result with
+    retriever and an LLM ``adapter`` (see :func:`build_adapter`). The ``rlm_run``
+    tools need ``config.rlm_run_enabled`` and a configuration from which the
+    worker subprocess can rebuild the agent. Serve the result with
     :func:`run_server`, or mount :func:`build_asgi_app` in an ASGI app; calling
     the SDK's ``run`` or ``streamable_http_app`` directly skips the security
     checks.
 
     Raises:
-        ConfigError: no tool can be published, or ``rewrite_prompt_file``
-            cannot be read.
+        ConfigError: no tool can be published, ``rewrite_prompt_file``
+            cannot be read, or ``rlm_run`` is enabled but its worker could not
+            rebuild the agent.
     """
     config = config or ServerConfig()
     capabilities: set[Capability] = set()
@@ -109,9 +128,12 @@ def build_server(
             capabilities.add(Capability.PAGE_READER)
     if adapter is not None:
         capabilities.add(Capability.LLM)
+    if config.rlm_run_enabled:
+        _check_rebuildable(config, retriever)
+        capabilities.add(Capability.RLM)
 
     published = [spec for spec in _TOOL_MATRIX if spec.needs <= capabilities]
-    if not published or service is None:
+    if not published:
         raise ConfigError(
             "nothing to publish: configure a retriever (PYRLM_MCP_ES_HOST or "
             "PYRLM_MCP_RETRIEVER_FACTORY)"
@@ -119,14 +141,25 @@ def build_server(
 
     server = MCPServer(
         config.name,
-        instructions=prompts.server_instructions([spec.instruction for spec in published]),
+        instructions=prompts.server_instructions(
+            [spec.instruction for spec in published if spec.instruction]
+        ),
         version=__version__,
         log_level=config.log_level,
     )
-    handlers = _retrieval_handlers(service, config)
+    handlers: dict[str, tuple[Callable[..., Any], str]] = {}
+    if service is not None:
+        handlers.update(_retrieval_handlers(service, config))
     if retriever is not None and adapter is not None:
         deep = DeepSearchService(retriever, adapter, config)
         handlers["deep_search"] = _deep_search_handler(deep, config)
+    if Capability.RLM in capabilities:
+        if config.repl_backend == "python":
+            logger.warning(
+                "rlm_run runs generated code with exec() (repl_backend=python): "
+                "a prompt injection in an indexed document can run code in the worker"
+            )
+        handlers.update(_run_handlers(RunRegistry(config), config))
     for spec in published:
         handler, description = handlers[spec.name]
         server.add_tool(
@@ -142,6 +175,26 @@ def build_server(
         return JSONResponse({"status": "ok"})
 
     return server
+
+
+def _check_rebuildable(config: ServerConfig, retriever: RetrieverProtocol | None) -> None:
+    """Fail unless the ``rlm_run`` worker can rebuild the agent from ``config`` alone.
+
+    The worker is a separate process: it cannot use the live objects passed to
+    :func:`build_server`, only factories and settings named in ``config``.
+    """
+    if config.rlm_factory is not None:
+        return
+    if config.llm_provider is None and config.adapter_factory is None:
+        raise ConfigError(
+            "rlm_run needs an LLM its worker can build: set PYRLM_MCP_LLM_MODEL, "
+            "PYRLM_MCP_ADAPTER_FACTORY or PYRLM_MCP_RLM_FACTORY"
+        )
+    if retriever is not None and config.elasticsearch is None and config.retriever_factory is None:
+        raise ConfigError(
+            "rlm_run's worker cannot rebuild the retriever passed to build_server: set "
+            "PYRLM_MCP_ES_HOST, PYRLM_MCP_RETRIEVER_FACTORY or PYRLM_MCP_RLM_FACTORY"
+        )
 
 
 def _retrieval_handlers(
@@ -293,6 +346,105 @@ def _deep_search_handler(
 
     deep_search.__annotations__["mode"] = Literal[tuple(config.search_modes)] | None  # ty: ignore[invalid-type-form]
     return deep_search, prompts.DEEP_SEARCH_DESCRIPTION
+
+
+def _run_handlers(
+    registry: RunRegistry, config: ServerConfig
+) -> dict[str, tuple[Callable[..., Any], str]]:
+    has_retriever = (
+        config.rlm_factory is not None
+        or config.elasticsearch is not None
+        or config.retriever_factory is not None
+    )
+
+    async def rlm_run(
+        query: str,
+        context: str | None = None,
+        max_steps: int | None = None,
+        max_total_tokens: int | None = None,
+    ) -> Annotated[CallToolResult, RLMRunResponse]:
+        with _tool_call("rlm_run"):
+            if not query.strip():
+                raise InvalidRequest("query must not be empty")
+            if len(query) > config.max_query_chars:
+                raise InvalidRequest(
+                    f"query has {len(query)} characters; the limit is {config.max_query_chars}"
+                )
+            if context is not None and len(context) > config.max_context_chars:
+                raise InvalidRequest(
+                    f"context has {len(context)} characters; the limit is "
+                    f"{config.max_context_chars}"
+                )
+            run_id = registry.start(
+                query=query,
+                context=context,
+                max_steps=_clamp(max_steps, config.rlm_max_steps),
+                max_total_tokens=_clamp(max_total_tokens, config.rlm_max_total_tokens),
+            )
+            handed = False
+            try:
+                await registry.wait(run_id, config.rlm_sync_wait_s)
+                result = _run_result(registry.snapshot(run_id))
+                handed = True
+                return result
+            finally:
+                if not handed:
+                    # Nobody can poll a run whose id never reached the client.
+                    registry.cancel(
+                        run_id, reason="the client disconnected before it received the run id"
+                    )
+
+    async def rlm_run_status(
+        run_id: str, wait_s: float = 20, include_trace: bool = False
+    ) -> Annotated[CallToolResult, RLMRunResponse]:
+        with _tool_call("rlm_run_status"):
+            await registry.wait(run_id, max(0.0, min(wait_s, config.rlm_status_max_wait_s)))
+            return _run_result(registry.snapshot(run_id, include_trace=include_trace))
+
+    async def rlm_run_cancel(run_id: str) -> Annotated[CallToolResult, RLMRunResponse]:
+        with _tool_call("rlm_run_cancel"):
+            registry.cancel(run_id)
+            await registry.wait(run_id, _CANCEL_WAIT_S)
+            return _run_result(registry.snapshot(run_id))
+
+    handlers: dict[str, tuple[Callable[..., Any], str]] = {
+        "rlm_run": (rlm_run, prompts.RLM_RUN_DESCRIPTION),
+        "rlm_run_status": (rlm_run_status, prompts.RLM_RUN_STATUS_DESCRIPTION),
+        "rlm_run_cancel": (rlm_run_cancel, prompts.RLM_RUN_CANCEL_DESCRIPTION),
+    }
+    if not has_retriever:
+
+        async def rlm_run_on_context(
+            query: str,
+            context: str,
+            max_steps: int | None = None,
+            max_total_tokens: int | None = None,
+        ) -> Annotated[CallToolResult, RLMRunResponse]:
+            return await rlm_run(query, context, max_steps, max_total_tokens)
+
+        handlers["rlm_run"] = (
+            rlm_run_on_context,
+            f"{prompts.RLM_RUN_DESCRIPTION} {prompts.RLM_RUN_CONTEXT_REQUIRED}",
+        )
+    return handlers
+
+
+_CANCEL_WAIT_S = 10.0
+"""How long ``rlm_run_cancel`` waits for the killed worker to exit, so its answer is final."""
+
+
+def _clamp(value: int | None, limit: int) -> int:
+    return limit if value is None else max(1, min(value, limit))
+
+
+def _run_result(response: RLMRunResponse) -> CallToolResult:
+    """The same body for every status; failed, timed out and cancelled runs are errors."""
+    payload = response.model_dump(mode="json")
+    return CallToolResult(
+        content=[TextContent(text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+        is_error=response.status in FAILURE_STATUSES,
+    )
 
 
 @contextmanager

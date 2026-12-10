@@ -27,6 +27,7 @@ SearchMode = Literal["hybrid", "lexical", "semantic"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 LLMProvider = Literal["openai_compat"]
 Effort = Literal["low", "medium", "high"]
+ReplBackend = Literal["monty", "python"]
 
 ALL_SEARCH_MODES: tuple[SearchMode, ...] = ("hybrid", "lexical", "semantic")
 EFFORT_LEVELS: tuple[Effort, ...] = ("low", "medium", "high")
@@ -65,6 +66,11 @@ class ServerConfig(BaseModel):
 
     The LLM, which ``deep_search`` needs, is either ``llm_provider`` with
     ``llm_model`` or an ``adapter_factory``. Its API key is in :class:`Secrets`.
+
+    The ``rlm_*`` and ``run_*`` fields configure the opt-in ``rlm_run`` tools,
+    which run each agent in a worker subprocess rebuilt from this configuration.
+    Durations are in seconds. ``repl_backend="python"`` runs generated code with
+    ``exec()`` and needs ``allow_unsafe_python_repl``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -108,6 +114,26 @@ class ServerConfig(BaseModel):
     rewrite_prompt_file: str | None = None
     cache_dir: str | None = None
 
+    rlm_run_enabled: bool = False
+    rlm_factory: str | None = Field(
+        default=None, description='Dotted path "pkg.module:callable" returning an RLM.'
+    )
+    rlm_max_steps: int = Field(default=12, ge=1)
+    rlm_max_subcalls: int = Field(default=50, ge=1)
+    rlm_max_total_tokens: int = Field(default=200_000, ge=1)
+    rlm_parallel_subcalls: bool = False
+    rlm_timeout_s: float = Field(default=300.0, gt=0)
+    rlm_sync_wait_s: float = Field(default=20.0, ge=0)
+    rlm_status_max_wait_s: float = Field(default=25.0, ge=0)
+    run_lease_s: float = Field(default=60.0, gt=0)
+    run_ttl_s: float = Field(default=600.0, gt=0)
+    rlm_cell_timeout_s: float = Field(default=120.0, gt=0)
+    max_query_chars: int = Field(default=10_000, ge=1)
+    max_context_chars: int = Field(default=200_000, ge=1)
+    max_concurrent_runs: int = Field(default=2, ge=1)
+    repl_backend: ReplBackend = "monty"
+    allow_unsafe_python_repl: bool = False
+
     @model_validator(mode="after")
     def _check(self) -> ServerConfig:
         if not self.search_modes:
@@ -124,6 +150,13 @@ class ServerConfig(BaseModel):
             self.deep_search_max_effort
         ):
             raise ValueError("deep_search_default_effort must not exceed deep_search_max_effort")
+        if self.rlm_factory is not None and not self.rlm_run_enabled:
+            raise ValueError("rlm_factory needs rlm_run_enabled")
+        if self.repl_backend == "python" and not self.allow_unsafe_python_repl:
+            raise ValueError(
+                "repl_backend 'python' runs generated code with exec(); set "
+                f"{ENV_PREFIX}ALLOW_UNSAFE_PYTHON_REPL=1 to accept that"
+            )
         return self
 
     @property
@@ -189,6 +222,20 @@ class ServerConfig(BaseModel):
             max_concurrent_deep_search="MAX_CONCURRENT_DEEP_SEARCH",
             rewrite_prompt_file="REWRITE_PROMPT_FILE",
             cache_dir="CACHE_DIR",
+            rlm_factory="RLM_FACTORY",
+            rlm_max_steps="RLM_MAX_STEPS",
+            rlm_max_subcalls="RLM_MAX_SUBCALLS",
+            rlm_max_total_tokens="RLM_MAX_TOTAL_TOKENS",
+            rlm_timeout_s="RLM_TIMEOUT_S",
+            rlm_sync_wait_s="RLM_SYNC_WAIT_S",
+            rlm_status_max_wait_s="RLM_STATUS_MAX_WAIT_S",
+            run_lease_s="RUN_LEASE_S",
+            run_ttl_s="RUN_TTL_S",
+            rlm_cell_timeout_s="RLM_CELL_TIMEOUT_S",
+            max_query_chars="MAX_QUERY_CHARS",
+            max_context_chars="MAX_CONTEXT_CHARS",
+            max_concurrent_runs="MAX_CONCURRENT_RUNS",
+            repl_backend="REPL_BACKEND",
         )
         if (
             "llm_model" in values
@@ -210,9 +257,15 @@ class ServerConfig(BaseModel):
             values["elasticsearch"] = elasticsearch
             if "search_modes" not in values and elasticsearch.embedding_model is None:
                 values["search_modes"] = ("lexical",)
-        allow_unauthenticated = env.flag("ALLOW_UNAUTHENTICATED")
-        if allow_unauthenticated is not None:
-            values["allow_unauthenticated"] = allow_unauthenticated
+        for key, var in (
+            ("allow_unauthenticated", "ALLOW_UNAUTHENTICATED"),
+            ("rlm_run_enabled", "RLM_RUN"),
+            ("rlm_parallel_subcalls", "RLM_PARALLEL_SUBCALLS"),
+            ("allow_unsafe_python_repl", "ALLOW_UNSAFE_PYTHON_REPL"),
+        ):
+            flag = env.flag(var)
+            if flag is not None:
+                values[key] = flag
         base_filters = env.json_object("BASE_FILTERS")
         if base_filters is not None:
             values["base_filters"] = base_filters

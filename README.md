@@ -960,6 +960,16 @@ the server caps it at `PYRLM_MCP_DEEP_SEARCH_MAX_EFFORT`. Each result carries
 `diagnostics` with the rewrites, the LLM calls made and whether a step
 degraded.
 
+With `PYRLM_MCP_RLM_RUN=1`, the server also publishes the RLM loop itself:
+`rlm_run(query, context=None, max_steps=None, max_total_tokens=None)` hands the
+question to an RLM agent that searches, reads and reasons in a Monty sandbox.
+Each run is a separate worker process that the server kills on timeout or
+cancel. When the answer takes longer than about 20 s, `rlm_run` returns a
+`run_id`, and the client polls `rlm_run_status(run_id)` until the status is
+final; `rlm_run_cancel(run_id)` stops it. The worker builds the `RLM` from the
+same variables, or from `PYRLM_MCP_RLM_FACTORY=pkg.module:callable`. Runs live
+in the server's memory, so `rlm_run` needs a single server process.
+
 ```bash
 pip install "pyrlm-runtime[mcp,elasticsearch]"
 PYRLM_MCP_ES_HOST=https://my-cluster:9200 PYRLM_MCP_ES_INDEX=docs pyrlm-mcp

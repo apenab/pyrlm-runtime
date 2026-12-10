@@ -103,3 +103,72 @@ class DeepSearchResponse(SearchResponse):
     """Result of the ``deep_search`` tool: a search response plus diagnostics."""
 
     diagnostics: DeepSearchDiagnostics
+
+
+RunStatus = Literal[
+    "running",
+    "completed",
+    "no_answer",
+    "max_steps",
+    "budget_exceeded",
+    "loop_collapsed",
+    "timeout",
+    "cancelled",
+    "failed",
+]
+
+
+class RunProgress(BaseModel):
+    """How far an ``rlm_run`` has got."""
+
+    root_steps: int = Field(description="Root model calls made; the run stops at max_steps.")
+    max_steps: int = Field(description="Root step limit after clamping.")
+    subcalls: int = Field(
+        description="Subcalls made so far, recursive ones included; the run's subcall limit "
+        "counts the same."
+    )
+    tokens_used: int
+    max_total_tokens: int = Field(description="Token limit after clamping.")
+    elapsed_s: float
+
+
+class TraceStepSummary(BaseModel):
+    """One step of an ``rlm_run`` trace, with long fields truncated."""
+
+    step_id: int
+    kind: str
+    depth: int
+    code: str | None = None
+    output: str | None = None
+    error: str | None = None
+    tokens: int | None = None
+    elapsed_s: float | None = None
+
+
+class RLMRunResponse(BaseModel):
+    """Result of ``rlm_run``, ``rlm_run_status`` and ``rlm_run_cancel``."""
+
+    run_id: str = Field(description="Pass to rlm_run_status and rlm_run_cancel.")
+    status: RunStatus = Field(
+        description='"running" until the run ends; every other value is final.'
+    )
+    answer: str | None = None
+    progress: RunProgress
+    documents_read: list[str] = Field(
+        description="Ids the agent read by id or by page and found, in first-read order; "
+        "capped at 50, and an id longer than 512 characters is left out."
+    )
+    trace: list[TraceStepSummary] | None = Field(
+        default=None, description="Last steps of the run, present only with include_trace=true."
+    )
+    next_action: str | None = Field(
+        default=None, description="What to call next while the run is running."
+    )
+    error: str | None = Field(
+        default=None, description="Why a failed, timed out or cancelled run ended."
+    )
+    truncated: bool = Field(
+        default=False,
+        description="True when trace steps, document ids or the end of the answer were "
+        "dropped to fit the response size cap.",
+    )

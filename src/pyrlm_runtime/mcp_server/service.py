@@ -22,6 +22,12 @@ from .schemas import DocumentResponse, Page, PagesResponse, SearchHit, SearchRes
 MAX_PAGE_NUMBER = 1_000_000
 """Largest page number ``get_pages`` accepts; pages count from 1."""
 
+MAX_LISTED_DOCS = 10_000
+"""Most ids ``list_logical_doc_ids`` returns to an ``rlm_run`` agent."""
+
+MAX_STITCHED_PAGES = 2_000
+"""Most pages ``get_logical_document`` stitches for an ``rlm_run`` agent."""
+
 _SEARCH_METHODS: dict[SearchMode, str] = {
     "hybrid": "hybrid_search",
     "lexical": "search",
@@ -138,6 +144,30 @@ class RetrievalService:
             raw_hits, mode=chosen, top_k_applied=top_k_applied, include_content=include_content
         )
 
+    def scoped_hits(
+        self, query: str, *, mode: str, top_k: int, filters: dict[str, Any] | None
+    ) -> list[dict[str, Any]]:
+        """Raw hits of a search that follows the server's rules, denied metadata removed.
+
+        The rules are those of :meth:`search`: the query, mode and filter keys
+        are checked, ``top_k`` is clamped and ``base_filters`` are merged in.
+
+        Raises:
+            InvalidRequest: the request breaks one of the rules.
+        """
+        chosen = self.check_request(query, mode, filters)
+        hits = search_with(
+            self._scoped, chosen, query, top_k=self.clamp_top_k(top_k), filters=filters
+        )
+        return [self.redact(hit) for hit in hits]
+
+    def redact(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """A shallow copy of a retriever result without the denied metadata."""
+        metadata = raw.get("metadata")
+        if not isinstance(metadata, dict):
+            return dict(raw)
+        return {**raw, "metadata": self._metadata(raw)}
+
     def check_request(
         self, query: str, mode: str | None, filters: dict[str, Any] | None
     ) -> SearchMode:
@@ -199,15 +229,13 @@ class RetrievalService:
     ) -> PagesResponse:
         if self._get_pages is None:
             raise InvalidRequest("this retriever does not support get_pages")
-        max_pages = self._config.max_pages
-        if not pages or len(pages) > max_pages:
-            raise InvalidRequest(f"pages must list between 1 and {max_pages} page numbers")
-        if any(not 1 <= page <= MAX_PAGE_NUMBER for page in pages):
-            raise InvalidRequest(f"page numbers must be between 1 and {MAX_PAGE_NUMBER}")
-        radius_applied = max(0, min(radius, max_pages))
-        raw_pages = self._get_pages(
-            logical_doc_id, pages=list(pages), radius=radius_applied, max_pages=max_pages
-        )
+        if not pages:
+            raise InvalidRequest(
+                f"pages must list between 1 and {self._config.max_pages} page numbers"
+            )
+        page_args = self.page_args(pages=pages, radius=radius)
+        raw_pages = self._get_pages(logical_doc_id, **page_args)
+        max_pages, radius_applied = page_args["max_pages"], page_args["radius"]
         if not raw_pages:
             raise NotFound(
                 f"no pages found for logical_doc_id {logical_doc_id!r}. Pass the logical_doc_id of a search hit, not its doc_id."
@@ -222,6 +250,31 @@ class RetrievalService:
             max_pages_applied=max_pages,
             truncated=truncated,
         )
+
+    def page_args(
+        self, *, pages: Sequence[int] | None, radius: int = 0, max_pages: int | None = None
+    ) -> dict[str, Any]:
+        """Keyword arguments of a retriever page read, within the server's ``max_pages``.
+
+        ``radius`` is clamped to ``[0, max_pages]`` and ``max_pages`` to
+        ``[1, max_pages]``; ``pages=None`` means the first pages.
+
+        Raises:
+            InvalidRequest: ``pages`` lists more than ``max_pages`` numbers, or
+                one outside ``[1, MAX_PAGE_NUMBER]``.
+        """
+        limit = self._config.max_pages
+        if pages is not None:
+            if len(pages) > limit:
+                raise InvalidRequest(f"pages must list between 1 and {limit} page numbers")
+            if any(not 1 <= page <= MAX_PAGE_NUMBER for page in pages):
+                raise InvalidRequest(f"page numbers must be between 1 and {MAX_PAGE_NUMBER}")
+            pages = list(pages)
+        return {
+            "pages": pages,
+            "radius": max(0, min(radius, limit)),
+            "max_pages": limit if max_pages is None else max(1, min(max_pages, limit)),
+        }
 
     def _resolve_mode(self, mode: str | None) -> SearchMode:
         available = self._config.search_modes
@@ -254,7 +307,7 @@ class RetrievalService:
         try:
             raw = self._scoped.get(doc_id)
         except Exception as exc:
-            if isinstance(exc, LookupError) or type(exc).__name__ == "NotFoundError":
+            if is_not_found(exc):
                 raise NotFound(f"document {doc_id!r} not found") from exc
             raise
         if not raw:
@@ -306,6 +359,11 @@ def search_with(
     """Run ``query`` through the retriever method that implements ``mode``."""
     method = getattr(retriever, _SEARCH_METHODS[mode])
     return method(query, top_k=top_k, filters=filters)
+
+
+def is_not_found(exc: BaseException) -> bool:
+    """True when a retriever raised ``exc`` because the id it was given does not exist."""
+    return isinstance(exc, LookupError) or type(exc).__name__ == "NotFoundError"
 
 
 def _touches_denied_field(key: str, denylist: Sequence[str]) -> bool:

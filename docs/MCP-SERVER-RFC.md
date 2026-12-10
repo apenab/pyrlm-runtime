@@ -21,9 +21,10 @@ La superficie se organiza en **tres capas de coste creciente**:
 |---|---|---|---|---|---|
 | **L1 — Primitivas** | `search`, `get_document`, `get_pages` | Acceso al `RetrieverProtocol` | No | ms | **Fase 1** |
 | **L2 — Pipeline** | `deep_search` | rewrite → fan-out → `union_pool` → `ListwiseReranker` | Sí, acotado | 5–60 s | **Fase 1** |
-| **L3 — Loop RLM** | `rlm_run`, `rlm_run_status`, `rlm_run_cancel` | Loop recursivo completo, REPL Monty, proceso aislado | Sí, presupuestado | 30 s – min | **Fase 2, condicionada** (§10) |
+| **L3 — Loop RLM** | `rlm_run`, `rlm_run_status`, `rlm_run_cancel` | Loop recursivo completo, REPL Monty, proceso aislado | Sí, presupuestado | 30 s – min | **Fase 2**: G2 pasó el 2026-12-10; implementada en PR-C, opt-in con `RLM_RUN=1` |
 
-Las tools se registran **por capacidad**: lo que no está configurado no se publica.
+Las tools se registran **por capacidad**: lo que no está configurado no se publica. L3,
+además, es opt-in: solo se publica con `RLM_RUN=1` (ver el estado de PR-C, §17).
 
 La revisión adversarial demostró que L3 **no es viable hoy** sin cambios previos en el
 núcleo (Monty corta a los 5 s de reloj cualquier celda que llame al LLM). Por eso el RFC
@@ -268,8 +269,8 @@ público con test y doc.
 | Configurado | Tools publicadas |
 |---|---|
 | Solo retriever | `search`, `get_document`, `get_pages`* |
-| Retriever + adapter LLM | + `deep_search`; + `rlm_run*` si Fase 2 y L3 es reconstruible en el hijo |
-| Solo adapter LLM | Fase 1: **se niega a arrancar** (no hay nada que publicar). Fase 2: `rlm_run*` con `context` obligatorio, validado en runtime |
+| Retriever + adapter LLM | + `deep_search`; + `rlm_run*` si Fase 2, `RLM_RUN=1` y L3 es reconstruible en el hijo |
+| Solo adapter LLM | Fase 1: **se niega a arrancar** (no hay nada que publicar). Fase 2 con `RLM_RUN=1`: `rlm_run*` con `context` obligatorio en el schema |
 | Nada | El servidor se niega a arrancar |
 
 Las `instructions` del servidor se **generan por capacidad**: nunca mencionan una tool
@@ -589,7 +590,7 @@ Sin carga implícita de `.env` (`--env-file` explícito).
 | LLM | `LLM_PROVIDER` (`openai_compat`; `vertex_ai` cuando esté T-03), `LLM_MODEL`, `SUBCALL_MODEL`, `LLM_CALL_TIMEOUT_S` (60\*), o `ADAPTER_FACTORY` para todo lo demás (Azure incluido) |
 | Límites | `MAX_TOP_K`, `MAX_CONTENT_CHARS`, `MAX_DOCUMENT_CHARS`, `MAX_RESPONSE_CHARS`, `METADATA_DENYLIST`, `FILTERABLE_FIELDS`, `BASE_FILTERS` (JSON) |
 | L2 | `DEEP_SEARCH_DEFAULT_EFFORT` (`low`\*), `DEEP_SEARCH_MAX_EFFORT` (`medium`\*), `DEEP_SEARCH_TIMEOUT_S` (90\*), `REWRITE_PROMPT_FILE`, `MAX_CONCURRENT_DEEP_SEARCH` (4\*), `CACHE_DIR` (sin definir\* = L2 sin caché) |
-| L3 | `RLM_FACTORY`, `RLM_MAX_STEPS`, `RLM_MAX_SUBCALLS`, `RLM_MAX_TOTAL_TOKENS`, `RLM_PARALLEL_SUBCALLS`, `RLM_TIMEOUT_S`, `RLM_SYNC_WAIT_S`, `RLM_STATUS_MAX_WAIT_S`, `RUN_LEASE_S`, `RUN_TTL_S`, `RLM_CELL_TIMEOUT_S`, `MAX_CONTEXT_CHARS`, `MAX_CONCURRENT_RUNS`, `REPL_BACKEND`, `ALLOW_UNSAFE_PYTHON_REPL` |
+| L3 | `RLM_RUN` (opt-in), `RLM_FACTORY`, `RLM_MAX_STEPS`, `RLM_MAX_SUBCALLS`, `RLM_MAX_TOTAL_TOKENS`, `RLM_PARALLEL_SUBCALLS`, `RLM_TIMEOUT_S`, `RLM_SYNC_WAIT_S`, `RLM_STATUS_MAX_WAIT_S`, `RUN_LEASE_S`, `RUN_TTL_S`, `RLM_CELL_TIMEOUT_S`, `MAX_CONTEXT_CHARS`, `MAX_CONCURRENT_RUNS`, `REPL_BACKEND`, `ALLOW_UNSAFE_PYTHON_REPL` |
 
 Credenciales: las que **ya** leen los adapters y el retriever, documentadas tal cual —
 `LLM_API_KEY`/`LLM_BASE_URL`/`OPENAI_API_KEY`/`OPENAI_BASE_URL`; ADC de GCP; y
@@ -923,6 +924,17 @@ Bug fixes independientes de MCP, cada uno con su test de regresión. Mergeable y
 | T-C05 | **G2:** pre-registrar ≥ 50 queries, correr la comparación pareada, aplicar la regla, registrar el resultado |
 
 ### PR-C — `feat(mcp): rlm_run tools` (solo si G2 pasa)
+
+**Estado (2026-12-10):** G2 pasó (54 de 54 completadas en ambos brazos; 0 de 189 celdas
+Monty con error de sandbox) y PR-C implementa L3. Desviaciones respecto a este RFC, con su
+motivo, en la descripción de PR-C y en `docs/MCP.md`:
+
+- L3 es **opt-in** (`RLM_RUN=1`) en vez de publicarse solo por capacidad.
+- Con `RLM_RUN=1`, si el hijo no puede reconstruir el retriever o el adapter, el servidor
+  no arranca (`ConfigError`) en vez de omitir L3 y registrarlo en el log.
+- `MAX_QUERY_CHARS` limita la `query` de `rlm_run`.
+- Sin retriever, el schema de `rlm_run` marca `context` como obligatorio.
+- `RLMRunResponse` añade los campos `error` y `truncated`, y `progress.max_total_tokens`.
 
 | Task | Contenido |
 |---|---|
