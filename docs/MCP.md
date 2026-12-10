@@ -417,11 +417,11 @@ All three return the same result:
 | `run_id` | Handle of the run |
 | `status` | See below |
 | `answer` | Final answer, or `null` while running or when the run produced none |
-| `progress` | `root_steps`, `max_steps`, `subcalls`, `tokens_used`, `max_total_tokens`, `elapsed_s`. Only root steps count against `max_steps`, and the summary call a run makes when it reaches `max_steps` does not count; `tokens_used` counts each model call once. `max_steps` and `max_total_tokens` are the values after clamping |
-| `documents_read` | Ids the agent read by id (`es_get`, `es_get_pages` and the like), in order, at most 50. Search hits it only looked at are not listed |
+| `progress` | `root_steps`, `max_steps`, `subcalls`, `tokens_used`, `max_total_tokens`, `elapsed_s`. `subcalls` counts recursive subcalls too, as `RLM_MAX_SUBCALLS` does. Only root steps count against `max_steps`, and the summary call a run makes when it reaches `max_steps` does not count; `tokens_used` counts each model call once. `max_steps` and `max_total_tokens` are the values after clamping |
+| `documents_read` | Ids the agent read by id (`es_get`, `es_get_pages` and the like) and found, in order, at most 50. An id longer than 512 characters is left out. Search hits it only looked at are not listed |
 | `trace` | With `include_trace=true`: `step_id`, `kind`, `depth`, `code`, `output`, `error` (each cut to 500 characters), `tokens`, `elapsed_s` |
 | `next_action` | While running: the call to make next. Otherwise `null` |
-| `error` | Why a run failed, timed out or was cancelled. Otherwise `null` |
+| `error` | Why a run failed, timed out or was cancelled, at most 2,000 characters. Otherwise `null` |
 | `truncated` | `true` when the oldest trace steps, then the last `documents_read` ids, then the end of the answer, were dropped so the whole response fits `MAX_RESPONSE_CHARS` |
 
 | `status` | Meaning | Tool error |
@@ -493,6 +493,10 @@ through the same rules as the server's tools:
   with `FILTERABLE_FIELDS` set it works only when that list names `doc_id`.
 - Every hit and every read by id (`es_get`, `es_get_pages` and the like) has
   the `METADATA_DENYLIST` fields removed.
+- Page reads follow the `get_pages` limits: `radius` and `max_pages` are
+  clamped to `MAX_PAGES`, and a list of more than `MAX_PAGES` pages is refused.
+  A logical-document read returns at most 2,000 pages and a listing at most
+  10,000 ids.
 - Listing and reads by id are **not** scoped by `BASE_FILTERS`, as for
   `get_document` and `get_pages`: `es_list_logical_doc_ids` lists every logical
   document in the index, and `es_get` reads any id.
