@@ -43,6 +43,8 @@ SUMMARY_CHARS = 500
 _READS_BY_ID = frozenset({"get_logical_document", "get_pages", "get_pages_text"})
 _SUBCALL_KINDS = frozenset({"subcall", "recursive_subcall"})
 _BACKEND = "the retrieval backend"
+_MAX_STEPS_SUMMARY = "[max_steps_summary]"
+"""``prompt_summary`` of the answer call ``RLM`` makes after the last root step."""
 
 
 class Rejected(Exception):
@@ -179,7 +181,9 @@ class ProgressListener:
     Counts and writes under one lock, so lines leave in step order with
     monotonic totals even when parallel subcalls finish on other threads.
     ``tokens_used`` is :attr:`Trace.total_tokens`, the number the final result
-    reports, so recursive subcalls are not counted twice.
+    reports, so recursive subcalls are not counted twice. ``root_steps``
+    leaves out the summary call after the last step, so it never passes
+    ``max_steps``.
     """
 
     def __init__(self, writer: JsonlWriter) -> None:
@@ -195,7 +199,11 @@ class ProgressListener:
             return
         with self._lock:
             self._trace.add(step)
-            if step.depth == 0 and step.kind == "root_call":
+            if (
+                step.depth == 0
+                and step.kind == "root_call"
+                and step.prompt_summary != _MAX_STEPS_SUMMARY
+            ):
                 self._root_steps += 1
             if step.depth == 0 and step.kind in _SUBCALL_KINDS:
                 self._subcalls += 1

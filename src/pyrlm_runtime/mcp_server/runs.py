@@ -73,6 +73,7 @@ class _Run:
     proc: subprocess.Popen[bytes]
     cache_dir: str
     max_steps: int
+    max_total_tokens: int
     started_at: float
     last_seen: float
     status: RunStatus = "running"
@@ -171,7 +172,12 @@ class RunRegistry:
         }
         now = time.monotonic()
         run = _Run(
-            proc=proc, cache_dir=cache_dir, max_steps=max_steps, started_at=now, last_seen=now
+            proc=proc,
+            cache_dir=cache_dir,
+            max_steps=max_steps,
+            max_total_tokens=max_total_tokens,
+            started_at=now,
+            last_seen=now,
         )
         run_id = secrets.token_urlsafe(32)
         with self._cond:
@@ -205,6 +211,7 @@ class RunRegistry:
                     max_steps=run.max_steps,
                     subcalls=run.subcalls,
                     tokens_used=run.tokens_used,
+                    max_total_tokens=run.max_total_tokens,
                     elapsed_s=round((run.finished_at or now) - run.started_at, 3),
                 ),
                 documents_read=list(run.documents_read),
