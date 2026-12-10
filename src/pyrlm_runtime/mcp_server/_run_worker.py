@@ -114,11 +114,11 @@ class RecordingRetriever:
     Searches go through :meth:`RetrievalService.scoped_hits`, like the
     ``search`` tool. ``get`` and the optional page methods of the wrapped
     retriever return their results without the denied metadata and call
-    ``record`` with their id after they succeed. Their errors reach the
-    agent as :class:`BackendError`, or ``KeyError`` for an unknown id. Any
-    other attribute passes through unchanged, and an attribute the wrapped
-    retriever lacks is missing here too: ``RLM`` probes for optional methods
-    with ``getattr``.
+    ``record`` with their id after they succeed. Any other method, such as
+    ``list_logical_doc_ids``, passes through unscoped. Errors of every method
+    reach the agent as :class:`BackendError`, or ``KeyError`` for an unknown
+    id. An attribute the wrapped retriever lacks is missing here too: ``RLM``
+    probes for optional methods with ``getattr``.
     """
 
     def __init__(
@@ -154,8 +154,15 @@ class RecordingRetriever:
 
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self._raw, name)
-        if name not in _READS_BY_ID or not callable(attribute):
+        if not callable(attribute):
             return attribute
+        if name not in _READS_BY_ID:
+
+            def sanitized(*args: Any, **kwargs: Any) -> Any:
+                with _sanitized(_BACKEND):
+                    return attribute(*args, **kwargs)
+
+            return sanitized
 
         def recorded(doc_id: str, *args: Any, **kwargs: Any) -> Any:
             with _sanitized(_BACKEND, doc_id):
