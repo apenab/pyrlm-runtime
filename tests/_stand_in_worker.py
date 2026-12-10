@@ -9,10 +9,16 @@ reads the request line, then:
   exits 0.
 - ``long_line``: writes one megabyte of a result line, never ends the line,
   and sleeps.
+- ``worst_answer`` and ``worst_error``: fill every field of the run at its
+  largest (50 steps whose text fields hold 500 characters, more document ids
+  than the registry keeps, some longer than an id may be), then write a
+  result whose answer has ``max_response_chars`` characters, or an error of
+  400,000 characters, and exit.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -24,7 +30,7 @@ from pathlib import Path
 def main() -> None:
     pid_file, mode = sys.argv[1:3]
     Path(pid_file).write_text(str(os.getpid()))
-    sys.stdin.readline()
+    request = json.loads(sys.stdin.readline())
     out = sys.stdout.buffer
     if mode == "result_then_hang":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -39,6 +45,28 @@ def main() -> None:
         out.write(b"x" * 1_000_000)
         out.flush()
         time.sleep(600)
+    elif mode in ("worst_answer", "worst_error"):
+        _write_worst(out, mode, request["config"]["max_response_chars"])
+
+
+def _write_worst(out, mode: str, max_response_chars: int) -> None:
+    def write(event: dict) -> None:
+        out.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+
+    text = "\u00e9" * 500
+    for step_id in range(60):
+        step = {"step_id": step_id, "kind": "repl_exec", "depth": 0}
+        step |= {"code": text, "output": text, "error": text, "tokens": 1, "elapsed_s": 1.0}
+        progress = {"root_steps": step_id, "subcalls": 0, "tokens_used": step_id}
+        write({"event": "step", "step": step, "progress": progress})
+    for index in range(80):
+        write({"event": "document", "doc_id": f"{index:03d}" + "d" * (509 if index % 2 else 600)})
+    if mode == "worst_answer":
+        answer = "\u00e9" * max_response_chars
+        write({"event": "result", "finish_reason": "completed", "answer": answer})
+    else:
+        write({"event": "error", "message": "e" * 400_000})
+    out.flush()
 
 
 if __name__ == "__main__":

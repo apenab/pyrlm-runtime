@@ -643,6 +643,20 @@ def test_agent_page_and_listing_reads_get_the_server_size_limits():
     ]
 
 
+def test_an_agent_read_that_finds_nothing_is_not_recorded():
+    from pyrlm_runtime.mcp_server._run_worker import RecordingRetriever
+    from pyrlm_runtime.mcp_server.service import RetrievalService
+
+    raw = PagedRetriever()
+    read: list[str] = []
+    retriever = RecordingRetriever(RetrievalService(raw, ServerConfig()), raw, read.append)
+
+    assert retriever.get_pages("nope", pages=[1]) == []
+    retriever.get_pages("a", pages=[1])
+
+    assert read == ["a"]
+
+
 class TestAgentDataRules:
     def test_denied_metadata_cannot_be_filtered_on_or_read(self, run_cells):
         steps = run_cells(
@@ -760,6 +774,24 @@ class TestWorkerProtocol:
         assert snapshot.status == "failed"
         assert snapshot.error == "the run worker exited unexpectedly (exit code 0)"
         assert snapshot.answer is None
+
+    @pytest.mark.parametrize("mode", ["worst_answer", "worst_error"])
+    def test_a_run_with_every_field_at_its_largest_fits_the_response_cap(self, stand_in, mode):
+        registry, run_id, _ = stand_in(mode)
+
+        self._settled(registry, run_id)
+        snapshot = registry.snapshot(run_id, include_trace=True)
+
+        text = json.dumps(snapshot.model_dump(mode="json"), ensure_ascii=False)
+        assert len(text) <= ServerConfig().max_response_chars
+        assert snapshot.truncated is True
+        if mode == "worst_answer":
+            assert (snapshot.status, snapshot.documents_read) == ("completed", [])
+            assert snapshot.answer and len(snapshot.answer) < ServerConfig().max_response_chars
+        else:
+            assert (snapshot.status, snapshot.error) == ("failed", "e" * 2_000)
+            assert snapshot.documents_read[0] == "001" + "d" * 509
+            assert all(len(doc_id) <= 512 for doc_id in snapshot.documents_read)
 
     def test_a_line_longer_than_the_limit_fails_the_run(self, stand_in):
         registry, run_id, pid = stand_in("long_line", max_response_chars=100)
