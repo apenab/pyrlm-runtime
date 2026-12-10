@@ -25,7 +25,7 @@ from mcp import Client  # noqa: E402
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
 from pyrlm_runtime.mcp_server import ConfigError, ServerConfig, build_server  # noqa: E402
 from pyrlm_runtime.mcp_server._run_worker import JsonlWriter, run  # noqa: E402
-from pyrlm_runtime.mcp_server.runs import WORKER_ARGV  # noqa: E402
+from pyrlm_runtime.mcp_server.runs import WORKER_ARGV, RunRegistry  # noqa: E402
 
 pytestmark = [
     pytest.mark.anyio,
@@ -38,6 +38,7 @@ RUN_CONFIG = {
     "retriever_factory": "_run_fakes:make_retriever",
 }
 DEADLINE_S = 15.0
+STAND_IN = (sys.executable, str(Path(__file__).with_name("_stand_in_worker.py")))
 
 
 @pytest.fixture
@@ -551,3 +552,44 @@ class TestAgentErrors:
         )
 
         assert (steps[0]["error"], steps[0]["output"]) == (None, "missing\n")
+
+
+class TestWorkerProtocol:
+    """The registry against a stand-in worker that breaks the protocol."""
+
+    @pytest.fixture
+    def stand_in(self, tmp_path):
+        """Start one run of the stand-in worker in ``mode``; return its registry, run id and pid."""
+        registries: list[RunRegistry] = []
+        pid_file = tmp_path / "stand-in.pid"
+
+        def start(mode: str, **overrides) -> tuple[RunRegistry, str, int]:
+            config = ServerConfig(**{**RUN_CONFIG, "rlm_timeout_s": 60, **overrides})
+            registry = RunRegistry(config, worker_argv=[*STAND_IN, str(pid_file), mode])
+            registries.append(registry)
+            run_id = registry.start(query="q", context="c", max_steps=1, max_total_tokens=10)
+            deadline = time.monotonic() + DEADLINE_S
+            while _worker_pid(pid_file) is None:
+                assert time.monotonic() < deadline, "the stand-in worker never started"
+                time.sleep(0.02)
+            return registry, run_id, _worker_pid(pid_file)
+
+        yield start
+        for registry in registries:
+            registry.shutdown()
+
+    @staticmethod
+    def _settled(registry: RunRegistry, run_id: str):
+        deadline = time.monotonic() + DEADLINE_S
+        while (snapshot := registry.snapshot(run_id)).status == "running":
+            assert time.monotonic() < deadline, "the run is still running"
+            time.sleep(0.02)
+        return snapshot
+
+    def test_a_result_ends_the_run_even_when_the_worker_hangs(self, stand_in):
+        registry, run_id, pid = stand_in("result_then_hang")
+
+        snapshot = self._settled(registry, run_id)
+
+        assert (snapshot.status, snapshot.answer) == ("completed", "a")
+        assert not _alive(pid)
