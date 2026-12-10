@@ -32,8 +32,6 @@ from dataclasses import dataclass, field
 from typing import Any, get_args
 
 import anyio
-import anyio.from_thread
-import anyio.lowlevel
 
 from pyrlm_runtime import FinishReason
 
@@ -59,6 +57,9 @@ _BEARER_TOKEN = ENV_PREFIX + "BEARER_TOKEN"
 
 _POLL_S = 0.2
 """How often the reader checks whether a silent worker has exited."""
+
+_WAIT_POLL_S = 0.05
+"""How often :meth:`RunRegistry.wait` checks whether the run has finished."""
 
 _CHUNK_BYTES = 65_536
 
@@ -88,7 +89,6 @@ class _Run:
     trace: deque[TraceStepSummary] = field(default_factory=lambda: deque(maxlen=MAX_TRACE_STEPS))
     finished_at: float | None = None
     pollers: int = 0
-    waiters: list[tuple[anyio.Event, anyio.lowlevel.EventLoopToken]] = field(default_factory=list)
 
 
 class RunRegistry:
@@ -234,18 +234,18 @@ class RunRegistry:
             run = self._find(run_id)
             if run.status != "running":
                 return
-            waiter = (anyio.Event(), anyio.lowlevel.current_token())
-            run.waiters.append(waiter)
             run.pollers += 1
         try:
             with anyio.move_on_after(timeout):
-                await waiter[0].wait()
+                while True:
+                    with self._cond:
+                        if run.status != "running":
+                            return
+                    await anyio.sleep(_WAIT_POLL_S)
         finally:
             with self._cond:
                 run.pollers -= 1
                 run.last_seen = time.monotonic()
-                if waiter in run.waiters:
-                    run.waiters.remove(waiter)
                 self._cond.notify()
 
     def cancel(self, run_id: str, *, reason: str = "cancelled by the client") -> None:
@@ -335,7 +335,6 @@ class RunRegistry:
                 run.tokens_used = int(result.get("tokens_used") or run.tokens_used)
             run.finished_at = time.monotonic()
             self._live -= 1
-            waiters, run.waiters = run.waiters, []
             self._cond.notify()
         logger.info(
             "rlm_run status=%s root_steps=%d tokens=%d elapsed_s=%.1f",
@@ -344,10 +343,6 @@ class RunRegistry:
             run.tokens_used,
             run.finished_at - run.started_at,
         )
-        for event, token in waiters:
-            # The waiter's event loop may be gone; then nobody is waiting.
-            with contextlib.suppress(RuntimeError):
-                anyio.from_thread.run_sync(event.set, token=token)
 
     def _reap(self) -> None:
         with self._cond:
