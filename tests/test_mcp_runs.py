@@ -19,7 +19,7 @@ pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
 from _mcp_fakes import PagedRetriever  # noqa: E402
-from _run_fakes import CHILD, MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
+from _run_fakes import CHILD, ENV_NAMES, MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
@@ -453,6 +453,20 @@ class TestWorkerRules:
         assert payload["answer"] == "rested"
         [cell] = [step for step in payload["trace"] if step["kind"] == "repl_exec"]
         assert "time limit exceeded" in cell["error"], payload["trace"]
+
+    async def test_the_worker_gets_the_backend_keys_but_not_the_bearer_token(
+        self, tmp_path, monkeypatch
+    ):
+        names_file = tmp_path / "env.json"
+        monkeypatch.setenv(ENV_NAMES, str(names_file))
+        monkeypatch.setenv("PYRLM_MCP_BEARER_TOKEN", "bearer-secret")
+        monkeypatch.setenv("PYRLM_MCP_LLM_API_KEY", "llm-key")
+        async with _client() as client:
+            await client.call_tool("rlm_run", {"query": "q"})
+
+        names = json.loads(names_file.read_text())
+        assert "PYRLM_MCP_LLM_API_KEY" in names
+        assert "PYRLM_MCP_BEARER_TOKEN" not in names
 
     async def test_worker_prints_never_reach_stdout_or_the_jsonl_channel(self, scenario, capfd):
         scenario("noisy")

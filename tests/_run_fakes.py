@@ -19,7 +19,8 @@ behaviour with ``monkeypatch.setenv(SCENARIO, ...)``. Scenarios:
 
 Every model call first writes the worker's pid to the file named by
 ``MARKER``, when that variable is set, so a test knows the worker is up and
-inside the agent loop.
+inside the agent loop, and the names of the worker's environment variables
+to the file named by ``ENV_NAMES``, when that variable is set.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from pyrlm_runtime.adapters import ModelResponse, Usage
 SCENARIO = "PYRLM_TEST_RUN_SCENARIO"
 MARKER = "PYRLM_TEST_RUN_MARKER"
 CHILD = "PYRLM_TEST_RUN_CHILD"
+ENV_NAMES = "PYRLM_TEST_RUN_ENV_NAMES"
 REPLIES = "PYRLM_TEST_RUN_REPLIES"
 RAISE = "<raise>"
 
@@ -63,6 +65,10 @@ class ScenarioAdapter:
         if marker:
             with open(marker, "w") as handle:
                 handle.write(str(os.getpid()))
+        env_names = os.environ.get(ENV_NAMES)
+        if env_names:
+            with open(env_names, "w") as handle:
+                json.dump(sorted(os.environ), handle)
         self.calls += 1
         text = self._reply()
         return ModelResponse(text=text, usage=Usage(10, 5, 15))
