@@ -663,9 +663,19 @@ class RLM:
         ) -> str:
             if max_tokens is None:
                 max_tokens = self.subcall_max_output_tokens
-            nonlocal subcall_made
+            nonlocal subcall_made, stopped_by
             subcall_started = time.perf_counter()
             try:
+                if (
+                    policy.max_total_tokens is not None
+                    and policy.total_tokens >= policy.max_total_tokens
+                ):
+                    raise MaxTokensExceeded("max_total_tokens exceeded")
+                if (
+                    policy.max_subcall_tokens is not None
+                    and policy.subcall_tokens >= policy.max_subcall_tokens
+                ):
+                    raise MaxTokensExceeded("max_subcall_tokens exceeded")
                 policy.check_subcall(depth)
             except (MaxSubcallsExceeded, MaxTokensExceeded) as exc:
                 if reserved_tokens > 0:
@@ -722,9 +732,11 @@ class RLM:
             # to the single-shot path below.
             if self.recursive_subcalls and depth < self.max_recursion_depth:
                 child_policy = None  # set in the "child" branch; read in except
+                sub_trace: Trace | None = None
                 try:
                     if self.recursion_impl == "fork":
                         # Legacy mini-loop, kept behind the flag for the A/B benchmark.
+                        sub_trace = Trace(steps=[])
                         result_text, sub_trace = _run_recursive_subcall(
                             text=text,
                             adapter=effective_subcall_adapter,
@@ -741,6 +753,7 @@ class RLM:
                             max_history_tokens=self.max_history_tokens,
                             log_truncate_code=self.log_truncate_code,
                             log_truncate_prompt_summary=self.log_truncate_prompt_summary,
+                            trace=sub_trace,
                         )
                     else:
                         # "child": re-enter the real run() loop as a child RLM at this
@@ -808,12 +821,19 @@ class RLM:
                     # can finalize with what it already has.
                     if child_policy is not None:
                         policy.account_subtree(subcalls=child_policy.subcalls)
-                    if reserved_tokens > 0:
-                        policy.release_subcall_tokens(reserved_tokens)
                     logger.warning("Recursive child exhausted budget at depth=%s: %s", depth, exc)
                     from .adapters.base import Usage
 
-                    spent = child_policy.total_tokens if child_policy is not None else 0
+                    spent = (
+                        child_policy.total_tokens
+                        if child_policy is not None
+                        else (sub_trace.total_tokens if sub_trace is not None else 0)
+                    )
+                    _, total_exceeded = policy.record_subcall_tokens(
+                        spent, reserved_tokens=reserved_tokens
+                    )
+                    if total_exceeded:
+                        stopped_by = "budget_exceeded"
                     result_text = (
                         f"[SUBCALL_LIMIT] {exc}. The recursive sub-analysis ran out "
                         "of budget before finishing. Build your final answer from the "
@@ -851,12 +871,14 @@ class RLM:
                 aggregated_usage = Usage(
                     prompt_tokens=0, completion_tokens=0, total_tokens=total_tokens
                 )
-                try:
-                    if reserved_tokens > 0:
-                        policy.finalize_subcall_tokens(reserved_tokens, total_tokens)
-                    else:
-                        policy.add_subcall_tokens(total_tokens)
-                except MaxTokensExceeded:
+                _, total_exceeded = policy.record_subcall_tokens(
+                    total_tokens, reserved_tokens=reserved_tokens
+                )
+                if total_exceeded or (
+                    policy.max_total_tokens is not None
+                    and sub_trace.finish_reason == "budget_exceeded"
+                ):
+                    stopped_by = "budget_exceeded"
                     logger.warning(
                         "Token budget exceeded after recursive subcall; returning partial result"
                     )
@@ -923,13 +945,12 @@ class RLM:
                 raise
             subcall_made = True
             logger.debug("subcall complete depth=%s tokens=%s", depth, response.usage.total_tokens)
-            if reserved_tokens > 0:
-                policy.finalize_subcall_tokens(reserved_tokens, response.usage.total_tokens)
-            else:
-                try:
-                    policy.add_subcall_tokens(response.usage.total_tokens)
-                except MaxTokensExceeded:
-                    logger.warning("Token budget exceeded after subcall; returning partial result")
+            _, total_exceeded = policy.record_subcall_tokens(
+                response.usage.total_tokens, reserved_tokens=reserved_tokens
+            )
+            if total_exceeded:
+                stopped_by = "budget_exceeded"
+                logger.warning("Token budget exceeded after subcall; returning partial result")
             cache.set(cache_key, CacheRecord(text=response.text, usage=response.usage))
             add_step(
                 TraceStep(
@@ -2001,6 +2022,42 @@ class RLM:
                     return cleaned
             return None
 
+        def salvage_on_budget_exceeded(
+            final_cand: tuple[str, str] | None,
+            fallback_text: str,
+            *,
+            check_stdout: bool = True,
+        ) -> tuple[str, Trace]:
+            resolved = maybe_auto_finalize()
+            if resolved is not None:
+                return finish(resolved)
+            resolved = maybe_finish_common_result_var()
+            if resolved is not None:
+                return finish(resolved)
+            if final_cand and _can_finalize(
+                require_repl=self.require_repl_before_final,
+                repl_executed=repl_executed,
+                require_subcall=self.require_subcall_before_final,
+                subcall_made=subcall_made,
+                min_steps=self.min_steps,
+                current_step=policy.steps,
+            ):
+                resolved = _try_resolve_final(final_cand, repl)
+                if resolved is not None:
+                    return finish(resolved)
+            if check_stdout and last_stdout and last_stdout.strip():
+                return finish(last_stdout.strip())
+            if run_fallback("max_tokens_exceeded"):
+                resolved = maybe_auto_finalize()
+                if resolved is not None:
+                    return finish(resolved)
+                resolved = maybe_finish_common_result_var()
+                if resolved is not None:
+                    return finish(resolved)
+                if last_stdout and last_stdout.strip():
+                    return finish(last_stdout.strip())
+            return finish(fallback_text)
+
         def run_fallback(reason: str) -> bool:
             nonlocal last_stdout, last_error, last_state_summary, repl_executed, fallback_executed
             if not self.fallback_code or fallback_executed:
@@ -2169,20 +2226,21 @@ class RLM:
                         summary_resp = self.adapter.complete(
                             summary_msgs, max_tokens=self.max_output_tokens, temperature=0.0
                         )
-                        if summary_resp.text and summary_resp.text.strip():
-                            add_step(
-                                TraceStep(
-                                    step_id=next_step_id(),
-                                    kind="root_call",
-                                    depth=0,
-                                    prompt_summary="[max_steps_summary]",
-                                    code=_truncate(summary_resp.text, self.log_truncate_code),
-                                    output=summary_resp.text,
-                                    usage=summary_resp.usage,
-                                    model=summary_resp.model_id,
-                                    elapsed=time.perf_counter() - summary_started,
-                                )
+                        policy.record_tokens(summary_resp.usage.total_tokens)
+                        add_step(
+                            TraceStep(
+                                step_id=next_step_id(),
+                                kind="root_call",
+                                depth=0,
+                                prompt_summary="[max_steps_summary]",
+                                code=_truncate(summary_resp.text, self.log_truncate_code),
+                                output=summary_resp.text,
+                                usage=summary_resp.usage,
+                                model=summary_resp.model_id,
+                                elapsed=time.perf_counter() - summary_started,
                             )
+                        )
+                        if summary_resp.text and summary_resp.text.strip():
                             return finish(summary_resp.text.strip())
                     except Exception:
                         pass
@@ -2226,10 +2284,7 @@ class RLM:
                             # overflow abort mid-compaction — the next root call's
                             # own accounting will surface it.
                             if compaction_tokens > 0:
-                                try:
-                                    policy.add_tokens(compaction_tokens)
-                                except MaxTokensExceeded:
-                                    pass
+                                policy.record_tokens(compaction_tokens)
                             compaction_history.append(
                                 {"type": "summary", "content": history[2].get("content", "")}
                             )
@@ -2317,9 +2372,7 @@ class RLM:
                     "total_tokens": response.usage.total_tokens,
                 },
             )
-            try:
-                policy.add_tokens(response.usage.total_tokens)
-            except MaxTokensExceeded:
+            if policy.record_tokens(response.usage.total_tokens):
                 stopped_by = "budget_exceeded"
                 logger.warning(
                     "Token budget exceeded after root call; triggering graceful finalization"
@@ -2351,6 +2404,7 @@ class RLM:
                 if resolved is not None:
                     return finish(resolved)
                 code = _extract_code(cleaned)
+                code_ran = False
                 if _looks_like_code(code):
                     logger.debug("repl exec code=%s", _truncate(code, self.log_truncate_code))
                     repl_started = time.perf_counter()
@@ -2364,6 +2418,7 @@ class RLM:
                     if not result.stdout and not result.error:
                         last_state_summary = summarize_repl_state_change(state_before, state_after)
                     repl_executed = True
+                    code_ran = True
                     if result.error:
                         logger.debug("repl error=%s", result.error)
                     if result.stdout:
@@ -2385,47 +2440,9 @@ class RLM:
                             elapsed=time.perf_counter() - repl_started,
                         )
                     )
-                    resolved = maybe_auto_finalize()
-                    if resolved is not None:
-                        return finish(resolved)
-                    resolved = maybe_finish_common_result_var()
-                    if resolved is not None:
-                        return finish(resolved)
-                    if final and _can_finalize(
-                        require_repl=self.require_repl_before_final,
-                        repl_executed=repl_executed,
-                        require_subcall=self.require_subcall_before_final,
-                        subcall_made=subcall_made,
-                        min_steps=self.min_steps,
-                        current_step=policy.steps,
-                    ):
-                        resolved = _try_resolve_final(final, repl)
-                        if resolved is not None:
-                            return finish(resolved)
-                    if last_stdout and last_stdout.strip():
-                        return finish(last_stdout.strip())
-                # Run fallback code
-                if run_fallback("max_tokens_exceeded"):
-                    resolved = maybe_auto_finalize()
-                    if resolved is not None:
-                        return finish(resolved)
-                    resolved = maybe_finish_common_result_var()
-                    if resolved is not None:
-                        return finish(resolved)
-                    if last_stdout and last_stdout.strip():
-                        return finish(last_stdout.strip())
-                if final and _can_finalize(
-                    require_repl=self.require_repl_before_final,
-                    repl_executed=repl_executed,
-                    require_subcall=self.require_subcall_before_final,
-                    subcall_made=subcall_made,
-                    min_steps=self.min_steps,
-                    current_step=policy.steps,
-                ):
-                    resolved = _try_resolve_final(final, repl)
-                    if resolved is not None:
-                        return finish(resolved)
-                return finish(cleaned or NO_ANSWER)
+                return salvage_on_budget_exceeded(
+                    final, cleaned or NO_ANSWER, check_stdout=code_ran
+                )
 
             # Append assistant response to conversation history
             if self.conversation_history:
@@ -2712,6 +2729,8 @@ class RLM:
                     elapsed=time.perf_counter() - repl_started,
                 )
             )
+            if stopped_by == "budget_exceeded":
+                return salvage_on_budget_exceeded(final_unfenced, NO_ANSWER, check_stdout=True)
             if self.auto_finalize_var:
                 value = repl.get(self.auto_finalize_var)
                 if (
@@ -3051,6 +3070,7 @@ def _run_recursive_subcall(
     max_history_tokens: int = 0,
     log_truncate_code: int = 2000,
     log_truncate_prompt_summary: int = 2000,
+    trace: Trace | None = None,
 ) -> tuple[str, Trace]:
     """Run a mini-RLM loop for a recursive subcall.
 
@@ -3059,7 +3079,7 @@ def _run_recursive_subcall(
     """
     from .prompts import build_root_user_message
 
-    trace = Trace(steps=[])
+    trace = trace if trace is not None else Trace(steps=[])
     repl = create_repl() if create_repl is not None else PythonREPL()
     sub_context = Context.from_text(text)
 

@@ -756,7 +756,9 @@ def test_event_listener_emits_run_and_step_events_with_enriched_trace() -> None:
     assert repl_step.elapsed is not None
     assert subcall_step.output == "ok"
     assert listener.events[-1].tokens_used == sum(
-        step.usage.total_tokens for step in trace.steps if step.usage is not None
+        step.usage.total_tokens
+        for step in trace.steps
+        if step.usage is not None and not step.cache_hit
     )
 
 
