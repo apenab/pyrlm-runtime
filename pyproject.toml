@@ -1,6 +1,6 @@
 [project]
 name = "pyrlm-runtime"
-version = "1.0.3"
+version = "1.1.0"
 description = "Minimal runtime for Recursive Language Models (RLMs)."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -86,7 +86,7 @@ addopts = "-q"
 
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "1.0.3"
+version = "1.1.0"
 tag_format = "v$version"
 version_files = [
   "pyproject.toml:version",

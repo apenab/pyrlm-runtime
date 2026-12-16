@@ -1,3 +1,24 @@
+## v1.1.0 (2026-12-16)
+
+### Feat
+
+- **mcp**: rlm_run tools (#54)
+- **examples**: G2 gate harness and its result on claude-opus-5-5 (L3 passes) (#53)
+- **rlm**: configurable monty limits, monty prompt supplement and finish_reason (#47)
+- **mcp**: deep_search tool (#48)
+- **mcp**: server skeleton and retrieval tools (#45)
+- **docs**: add security note on RLM code execution with Monty backend
+
+### Fix
+
+- **mcp**: pre-release fixes for the MCP server (#58)
+- **mcp**: tell the rlm_run agent which searches fail on this server (#57)
+- concurrency and exception-safety bugs found during MCP design (#43)
+
+### Refactor
+
+- **vertex**: call Gemini through google-genai (#44)
+
 ## v1.0.3 (2026-06-09)
 
 ### Feat
