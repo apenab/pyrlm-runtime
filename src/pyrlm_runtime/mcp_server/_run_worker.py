@@ -29,7 +29,15 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 from pyrlm_runtime import RLM, Context, MontyLimits, Policy, Trace, TraceStep
 
-from .config import ENV_PREFIX, Secrets, ServerConfig, build_adapter, build_retriever, load_object
+from .config import (
+    ENV_PREFIX,
+    SearchMode,
+    Secrets,
+    ServerConfig,
+    build_adapter,
+    build_retriever,
+    load_object,
+)
 from .service import (
     MAX_LISTED_DOCS,
     MAX_STITCHED_PAGES,
@@ -52,6 +60,12 @@ _PAGE_READS = frozenset({"get_pages", "get_pages_text"})
 _BACKEND = "the retrieval backend"
 _MAX_STEPS_SUMMARY = "[max_steps_summary]"
 """``prompt_summary`` of the answer call ``RLM`` makes after the last root step."""
+_SEARCH_FUNCTIONS: dict[SearchMode, tuple[str, ...]] = {
+    "hybrid": ("es_hybrid_search", "es_hybrid_doc_search", "es_hybrid_search_in_doc"),
+    "lexical": ("es_search",),
+    "semantic": ("es_vector_search",),
+}
+"""The agent's search functions by the mode :class:`RecordingRetriever` runs them in."""
 
 
 class Rejected(Exception):
@@ -285,6 +299,27 @@ def _clip(text: str | None) -> str | None:
     return None if text is None else text[:SUMMARY_CHARS]
 
 
+def search_modes_note(modes: tuple[SearchMode, ...]) -> str:
+    """System prompt text naming the agent's searches that fail in ``modes``; empty when none do.
+
+    The library's retrieval prompt recommends the hybrid functions, so without
+    this note an agent on a server without ``hybrid`` spends its first cell on
+    a search that raises.
+    """
+    off = [name for mode, names in _SEARCH_FUNCTIONS.items() if mode not in modes for name in names]
+    if not off:
+        return ""
+    on = [name for mode in modes for name in _SEARCH_FUNCTIONS[mode]]
+    return (
+        "\n\n## Search modes on this server\n\n"
+        f"This server allows only these search modes: {', '.join(modes)}. "
+        f"Search with {', '.join(on)}. "
+        "These functions raise an error here, so never call them, even where other "
+        f"instructions recommend them: {', '.join(off)}. "
+        "The other es_* functions do not depend on the search mode.\n"
+    )
+
+
 def build_rlm(config: ServerConfig) -> RLM:
     """The RLM ``config`` describes: ``rlm_factory``, or the configured adapter and retriever.
 
@@ -346,6 +381,8 @@ def run(request: dict[str, Any], writer: JsonlWriter) -> None:
             rlm.monty_limits or MontyLimits(), max_duration_secs=config.rlm_cell_timeout_s
         ),
         parallel_subcalls=config.rlm_parallel_subcalls,
+        system_prompt_supplement=rlm.system_prompt_supplement
+        + ("" if rlm.retriever is None else search_modes_note(config.search_modes)),
         retriever=None
         if rlm.retriever is None
         else RecordingRetriever(RetrievalService(rlm.retriever, config), rlm.retriever, record),

@@ -109,7 +109,7 @@ set to an empty value is an empty list, which differs from leaving it unset.
 | `ES_CONTENT_FIELD`, `ES_VECTOR_FIELD` | `content`, `embedding` | Index field names |
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_BASE_URL` | `openai`, none, OpenAI | Query embeddings for `semantic` and `hybrid`. The OpenAI provider reads `OPENAI_API_KEY` |
 | `RETRIEVER_FACTORY` | none | `pkg.module:callable` that returns a `RetrieverProtocol` object. Called once, with no arguments. Exclusive with `ES_HOST` |
-| `SEARCH_MODES` | `hybrid,lexical,semantic` | Modes `search` accepts. The first is the default. With `ES_HOST` and no `EMBEDDING_MODEL`, the default is `lexical` only |
+| `SEARCH_MODES` | `hybrid,lexical,semantic` | Modes `search`, `deep_search` and the agent of `rlm_run` accept. The first is the default. With `ES_HOST` and no `EMBEDDING_MODEL`, the default is `lexical` only |
 | `MAX_TOP_K` | `50` | Upper bound for `top_k` |
 | `MAX_PREVIEW_CHARS` | `1000` | Per-hit `preview` length, whatever the retriever supplies |
 | `MAX_CONTENT_CHARS` | `4000` | Per-hit `content` length with `include_content=true` |
@@ -494,7 +494,14 @@ through the same rules as the server's tools:
   on them) run only in modes listed in `SEARCH_MODES`, get `BASE_FILTERS` and
   `MAX_TOP_K`, and have their filter keys checked against `METADATA_DENYLIST`,
   `FILTERABLE_FIELDS` and the `*` rule. A refused search raises an error the
-  agent can read. Note that `es_hybrid_search_in_doc` filters on `doc_id`, so
+  agent can read. `es_search` runs in `lexical` mode, `es_vector_search` in
+  `semantic`, and `es_hybrid_search`, `es_hybrid_doc_search` and
+  `es_hybrid_search_in_doc` in `hybrid`. When `SEARCH_MODES` leaves a mode
+  out, the server appends a short note to the agent's system prompt that
+  names the modes on offer, the functions to search with and the ones that
+  raise, so the agent does not spend its first cell on a hybrid search that
+  the library's prompt recommends. With every mode on, the prompt is the
+  library's own. Note that `es_hybrid_search_in_doc` filters on `doc_id`, so
   with `FILTERABLE_FIELDS` set it works only when that list names `doc_id`.
 - Every hit and every read by id (`es_get`, `es_get_pages` and the like) has
   the `METADATA_DENYLIST` fields removed.
