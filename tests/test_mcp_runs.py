@@ -19,13 +19,22 @@ pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
 from _mcp_fakes import PagedRetriever  # noqa: E402
-from _run_fakes import CHILD, ENV_NAMES, MARKER, RAISE, REPLIES, SCENARIO  # noqa: E402
+from _run_fakes import (  # noqa: E402
+    CHILD,
+    ENV_NAMES,
+    MARKER,
+    RAISE,
+    REPLIES,
+    SCENARIO,
+    SYSTEM_PROMPT,
+)
 from mcp import Client  # noqa: E402
 
 from pyrlm_runtime.env_monty import MONTY_AVAILABLE  # noqa: E402
 from pyrlm_runtime.mcp_server import ConfigError, ServerConfig, build_server  # noqa: E402
 from pyrlm_runtime.mcp_server._run_worker import JsonlWriter, run  # noqa: E402
 from pyrlm_runtime.mcp_server.runs import WORKER_ARGV, RunRegistry  # noqa: E402
+from pyrlm_runtime.prompts import BASE_SYSTEM_PROMPT, build_system_prompt  # noqa: E402
 
 pytestmark = [
     pytest.mark.anyio,
@@ -702,6 +711,82 @@ class TestAgentDataRules:
         assert "filter key 'page_num' is not allowed" in steps[0]["error"]
         assert "search mode 'lexical' is not available" in steps[1]["error"]
         assert (steps[2]["error"], steps[2]["output"]) == (None, "2\n")
+
+
+class TestAgentSearchModes:
+    """Before its first cell the agent learns which of its searches fail on this server."""
+
+    SEARCHES = {
+        "es_search": 'es_search("revenue")',
+        "es_vector_search": 'es_vector_search("revenue")',
+        "es_hybrid_search": 'es_hybrid_search("revenue")',
+        "es_hybrid_doc_search": 'es_hybrid_doc_search("revenue")',
+        "es_hybrid_search_in_doc": 'es_hybrid_search_in_doc("a", "revenue")',
+        "es_get_pages": 'es_get_pages("a", pages=[1])',
+    }
+    LIBRARY_PROMPT = build_system_prompt(
+        BASE_SYSTEM_PROMPT, retriever_available=True, repl_backend="monty"
+    )
+
+    @pytest.mark.parametrize(
+        ("modes", "note"),
+        [
+            pytest.param(
+                ("lexical",),
+                "\n\n## Search modes on this server\n\n"
+                "This server allows only these search modes: lexical. Search with es_search. "
+                "These functions raise an error here, so never call them, even where other "
+                "instructions recommend them: es_hybrid_search, es_hybrid_doc_search, "
+                "es_hybrid_search_in_doc, es_vector_search. "
+                "The other es_* functions do not depend on the search mode.\n",
+                id="lexical-only",
+            ),
+            pytest.param(
+                ("lexical", "hybrid"),
+                "\n\n## Search modes on this server\n\n"
+                "This server allows only these search modes: lexical, hybrid. Search with "
+                "es_search, es_hybrid_search, es_hybrid_doc_search, es_hybrid_search_in_doc. "
+                "These functions raise an error here, so never call them, even where other "
+                "instructions recommend them: es_vector_search. "
+                "The other es_* functions do not depend on the search mode.\n",
+                id="lexical-default-without-semantic",
+            ),
+            pytest.param(("hybrid", "lexical", "semantic"), "", id="every-mode"),
+        ],
+    )
+    async def test_the_prompt_names_exactly_the_searches_that_fail(
+        self, modes, note, scenario, monkeypatch, tmp_path
+    ):
+        prompt_file = tmp_path / "system_prompt.txt"
+        monkeypatch.setenv(SYSTEM_PROMPT, str(prompt_file))
+        scenario("script")
+        monkeypatch.setenv(
+            REPLIES, json.dumps([_cell(f"x = {call}") for call in self.SEARCHES.values()])
+        )
+        async with _client(search_modes=modes) as client:
+            run_id = _payload(await client.call_tool("rlm_run", {"query": "q", "max_steps": 10}))[
+                "run_id"
+            ]
+            result = await client.call_tool(
+                "rlm_run_status", {"run_id": run_id, "include_trace": True}
+            )
+
+        assert prompt_file.read_text() == self.LIBRARY_PROMPT + note
+        cells = [step for step in _payload(result)["trace"] if step["kind"] == "repl_exec"]
+        failed = [
+            name
+            for name, cell in zip(self.SEARCHES, cells, strict=True)
+            if cell["error"] is not None
+        ]
+        hybrid = ["es_hybrid_search", "es_hybrid_doc_search", "es_hybrid_search_in_doc"]
+        assert (
+            failed
+            == {
+                ("lexical",): ["es_vector_search", *hybrid],
+                ("lexical", "hybrid"): ["es_vector_search"],
+                ("hybrid", "lexical", "semantic"): [],
+            }[modes]
+        )
 
 
 class TestAgentErrors:

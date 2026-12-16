@@ -23,7 +23,9 @@ behaviour with ``monkeypatch.setenv(SCENARIO, ...)``. Scenarios:
 Every model call first writes the worker's pid to the file named by
 ``MARKER``, when that variable is set, so a test knows the worker is up and
 inside the agent loop, and the names of the worker's environment variables
-to the file named by ``ENV_NAMES``, when that variable is set.
+to the file named by ``ENV_NAMES``, when that variable is set. The first
+model call writes the system prompt the agent gets to the file named by
+``SYSTEM_PROMPT``, when that variable is set.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ MARKER = "PYRLM_TEST_RUN_MARKER"
 CHILD = "PYRLM_TEST_RUN_CHILD"
 ENV_NAMES = "PYRLM_TEST_RUN_ENV_NAMES"
 REPLIES = "PYRLM_TEST_RUN_REPLIES"
+SYSTEM_PROMPT = "PYRLM_TEST_RUN_SYSTEM_PROMPT"
 RAISE = "<raise>"
 
 READ_CELL = '```python\ndoc = es_get("a-p1")\nprint(doc["content"][:5])\n```'
@@ -73,6 +76,10 @@ class ScenarioAdapter:
         if env_names:
             with open(env_names, "w") as handle:
                 json.dump(sorted(os.environ), handle)
+        system_prompt = os.environ.get(SYSTEM_PROMPT)
+        if system_prompt and self.calls == 0:
+            with open(system_prompt, "w") as handle:
+                handle.write(messages[0]["content"])
         self.calls += 1
         text = self._reply()
         return ModelResponse(text=text, usage=Usage(10, 5, 15))
