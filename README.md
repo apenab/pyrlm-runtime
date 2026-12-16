@@ -908,6 +908,14 @@ First, install the optional Elasticsearch extra:
 pip install "pyrlm-runtime[elasticsearch]"
 ```
 
+The client's major version must match the cluster's. The extra installs the
+latest client (9.x), which an Elasticsearch 8.x cluster rejects with HTTP 400.
+For an 8.x cluster, pin it:
+
+```bash
+pip install "pyrlm-runtime[elasticsearch]" "elasticsearch[async]>=8,<9"
+```
+
 ```python
 from pyrlm_runtime import RLM
 from pyrlm_runtime.adapters import OpenAICompatAdapter
@@ -970,8 +978,15 @@ final; `rlm_run_cancel(run_id)` stops it. The worker builds the `RLM` from the
 same variables, or from `PYRLM_MCP_RLM_FACTORY=pkg.module:callable`. Runs live
 in the server's memory, so `rlm_run` needs a single server process.
 
+The `rlm_run` tools are experimental and off by default. They have been
+verified with a real model only on macOS, on a small corpus, with one client
+at a time and with lexical search only; follow-ups are tracked in
+[issue 55](https://github.com/apenab/pyrlm-runtime/issues/55).
+
 ```bash
 pip install "pyrlm-runtime[mcp,elasticsearch]"
+# For an Elasticsearch 8.x cluster, add "elasticsearch[async]>=8,<9": the
+# client's major version must match the cluster's.
 PYRLM_MCP_ES_HOST=https://my-cluster:9200 PYRLM_MCP_ES_INDEX=docs pyrlm-mcp
 ```
 

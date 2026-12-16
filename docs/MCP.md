@@ -20,6 +20,15 @@ pip install "pyrlm-runtime[mcp]"                 # custom retriever
 pip install "pyrlm-runtime[mcp,elasticsearch]"   # built-in Elasticsearch retriever
 ```
 
+The major version of the Elasticsearch client must match the cluster's. The
+`elasticsearch` extra (`elasticsearch[async]>=8.0`) installs the latest
+client, 9.x, and an 8.x cluster rejects its requests with HTTP 400
+(`BadRequestError(400, 'None')`). For an 8.x cluster, pin the client:
+
+```bash
+pip install "pyrlm-runtime[mcp,elasticsearch]" "elasticsearch[async]>=8,<9"
+```
+
 Importing `pyrlm_runtime` does not import the server or the `mcp` package.
 Importing `pyrlm_runtime.mcp_server` without the extra raises an `ImportError`
 that names the install command.
@@ -77,6 +86,20 @@ Clients send `Authorization: Bearer change-me`. To serve on a non-loopback
 address, read [Security](#security) first: the server refuses to start without
 a token and a Host allowlist.
 
+An HTTP client's read timeout must be longer than the longest a tool call
+waits before it answers. With the defaults that is:
+
+- above 25 s for the `rlm_run` tools: `rlm_run` waits `RLM_SYNC_WAIT_S`
+  (20 s) before it returns a `run_id`, and `rlm_run_status` waits up to
+  `RLM_STATUS_MAX_WAIT_S` (25 s);
+- above 150 s for `deep_search`: `DEEP_SEARCH_TIMEOUT_S` (90 s) plus
+  `LLM_CALL_TIMEOUT_S` (60 s), see [`deep_search`](#deep_search).
+
+A shorter read timeout fails the call before the result arrives. httpx's
+default of 5 s, for example, times out every `rlm_run` that does not finish
+within 5 s. Raise the client's read timeout, or lower `RLM_SYNC_WAIT_S` and
+`RLM_STATUS_MAX_WAIT_S` below it.
+
 ### Try it without Elasticsearch
 
 [`examples/mcp_server_demo.py`](../examples/mcp_server_demo.py) starts the
@@ -109,7 +132,7 @@ set to an empty value is an empty list, which differs from leaving it unset.
 | `ES_CONTENT_FIELD`, `ES_VECTOR_FIELD` | `content`, `embedding` | Index field names |
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_BASE_URL` | `openai`, none, OpenAI | Query embeddings for `semantic` and `hybrid`. The OpenAI provider reads `OPENAI_API_KEY` |
 | `RETRIEVER_FACTORY` | none | `pkg.module:callable` that returns a `RetrieverProtocol` object. Called once, with no arguments. Exclusive with `ES_HOST` |
-| `SEARCH_MODES` | `hybrid,lexical,semantic` | Modes `search`, `deep_search` and the agent of `rlm_run` accept. The first is the default. With `ES_HOST` and no `EMBEDDING_MODEL`, the default is `lexical` only |
+| `SEARCH_MODES` | `hybrid,lexical,semantic` | Modes `search`, `deep_search` and the agent of `rlm_run` accept. The first is the default for `search` and `deep_search`; the `rlm_run` agent has no default mode. With `ES_HOST` and no `EMBEDDING_MODEL`, the default is `lexical` only |
 | `MAX_TOP_K` | `50` | Upper bound for `top_k` |
 | `MAX_PREVIEW_CHARS` | `1000` | Per-hit `preview` length, whatever the retriever supplies |
 | `MAX_CONTENT_CHARS` | `4000` | Per-hit `content` length with `include_content=true` |
@@ -157,6 +180,11 @@ The `vertex_ai` adapter is not offered as a provider: its timeout relies on a
 signal, which does not fire in the worker threads that run `deep_search`.
 
 ### `rlm_run`
+
+The `rlm_run` tools are experimental. They have been verified with a real
+model only on macOS, on a small corpus, with one client at a time and with
+lexical search only; follow-ups are tracked in
+[issue 55](https://github.com/apenab/pyrlm-runtime/issues/55).
 
 The `rlm_run` tools are off by default. Set `RLM_RUN=1` to publish them. Each
 run starts a worker process that builds its own `RLM` from the configuration,
@@ -601,10 +629,11 @@ puts into the sandbox: the host functions (`es_*`, `llm_query`, and an
 in the worker, with arguments the agent chooses. The process isolates
 resources (CPU, memory, hangs), not privileges: it runs as the server's user
 with the server's environment, less `BEARER_TOKEN`. The `python` REPL is `exec()` with a whitelist, not a security
-boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1`. The server logs
-a warning at start-up when `REPL_BACKEND=python`; it logs none when
-`ALLOW_UNSAFE_PYTHON_REPL=1` is set with an `RLM_FACTORY` and the Monty
-backend, even though the factory's RLM may then use the python REPL. See
+boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1`. Whenever
+`ALLOW_UNSAFE_PYTHON_REPL=1` is set and `rlm_run` is published, the server logs
+a warning at start-up: with `REPL_BACKEND=python`, and also with an
+`RLM_FACTORY` and the Monty backend, because the factory's RLM may still use
+the python REPL. See
 [SECURITY-MONTY.md](SECURITY-MONTY.md).
 
 **Run cost.** Each run stops once it has spent `RLM_MAX_TOTAL_TOKENS` of the
