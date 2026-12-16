@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Estado** | Borrador v3 — incorpora dos pasadas de revisión adversarial del 2026-09-19 (§18) |
-| **Fecha** | 2026-09-19 |
+| **Estado** | Implementado (2026-12-10). Las tres capas están en `main`: L1 (#45), L2 (#48) y L3 (#54, opt-in con `RLM_RUN=1`). El texto es el borrador v3, con dos pasadas de revisión adversarial del 2026-09-19 (§18); donde el código mergeado y este texto difieren, manda el código y `docs/MCP.md` |
+| **Fecha** | 2026-09-19 (diseño), 2026-12-16 (estado) |
 | **Autor** | Antonio Pena (con Claude) |
 | **Ámbito** | Nuevo módulo opcional `pyrlm_runtime.mcp_server` + prerrequisitos en el núcleo |
 
