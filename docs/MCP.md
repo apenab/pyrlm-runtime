@@ -601,10 +601,11 @@ puts into the sandbox: the host functions (`es_*`, `llm_query`, and an
 in the worker, with arguments the agent chooses. The process isolates
 resources (CPU, memory, hangs), not privileges: it runs as the server's user
 with the server's environment, less `BEARER_TOKEN`. The `python` REPL is `exec()` with a whitelist, not a security
-boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1`. The server logs
-a warning at start-up when `REPL_BACKEND=python`; it logs none when
-`ALLOW_UNSAFE_PYTHON_REPL=1` is set with an `RLM_FACTORY` and the Monty
-backend, even though the factory's RLM may then use the python REPL. See
+boundary, which is why it needs `ALLOW_UNSAFE_PYTHON_REPL=1`. Whenever
+`ALLOW_UNSAFE_PYTHON_REPL=1` is set and `rlm_run` is published, the server logs
+a warning at start-up: with `REPL_BACKEND=python`, and also with an
+`RLM_FACTORY` and the Monty backend, because the factory's RLM may still use
+the python REPL. See
 [SECURITY-MONTY.md](SECURITY-MONTY.md).
 
 **Run cost.** Each run stops once it has spent `RLM_MAX_TOTAL_TOKENS` of the

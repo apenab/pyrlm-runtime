@@ -229,13 +229,28 @@ class TestCapabilities:
         with pytest.raises(ConfigError, match="needs an LLM"):
             build_server(retriever=None, config=config)
 
-    def test_python_backend_logs_a_warning(self, caplog):
-        config = ServerConfig(**RUN_CONFIG, repl_backend="python", allow_unsafe_python_repl=True)
-
+    @pytest.mark.parametrize(
+        "settings, warns",
+        [
+            ({**RUN_CONFIG}, False),
+            ({**RUN_CONFIG, "repl_backend": "python", "allow_unsafe_python_repl": True}, True),
+            (
+                {
+                    "rlm_run_enabled": True,
+                    "rlm_factory": "_run_fakes:make_rlm",
+                    "repl_backend": "monty",
+                    "allow_unsafe_python_repl": True,
+                },
+                True,
+            ),
+        ],
+        ids=["guard-off", "guard-on-python-backend", "guard-on-factory-monty"],
+    )
+    def test_unsafe_repl_guard_logs_a_start_up_warning(self, caplog, settings, warns):
         with caplog.at_level(logging.WARNING, logger="pyrlm_runtime.mcp_server"):
-            build_server(retriever=None, config=config)
+            build_server(retriever=None, config=ServerConfig(**settings))
 
-        assert "exec()" in caplog.text
+        assert ("ALLOW_UNSAFE_PYTHON_REPL is set" in caplog.text) is warns
 
 
 class TestRequestValidation:

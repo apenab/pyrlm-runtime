@@ -154,10 +154,12 @@ def build_server(
         deep = DeepSearchService(retriever, adapter, config)
         handlers["deep_search"] = _deep_search_handler(deep, config)
     if Capability.RLM in capabilities:
-        if config.repl_backend == "python":
+        if config.allow_unsafe_python_repl:
             logger.warning(
-                "rlm_run runs generated code with exec() (repl_backend=python): "
-                "a prompt injection in an indexed document can run code in the worker"
+                "ALLOW_UNSAFE_PYTHON_REPL is set: rlm_run may run generated code with exec() "
+                "in the python REPL (REPL_BACKEND=python, or an RLM_FACTORY RLM with "
+                "repl_backend='python'); a prompt injection in an indexed document can "
+                "then run code in the worker"
             )
         handlers.update(_run_handlers(RunRegistry(config), config))
     for spec in published:
